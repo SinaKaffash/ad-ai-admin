@@ -87,6 +87,13 @@ public role-grant request until Phase 3 can validate the target channel.
 - `POST /v1/identity/role-assignments`
 - `GET /v1/audit/events`
 
+## Dashboard sign-in
+
+The Next.js dashboard provides `/login` for organization-scoped email/password sign-in. A
+successful login stores only the backend-issued cookies; the password is not persisted by the
+frontend. The workspace verifies the session through `GET /v1/auth/me`, redirects expired or
+missing sessions to `/login`, and signs out through the CSRF-protected logout endpoint.
+
 OpenAPI is served from `/docs`. Authentication failures use safe stable codes; invalid credentials
 do not reveal whether the organization or user exists. Login identifiers and client metadata are
 keyed hashes in audit/session records. Successful login, failed/denied login, logout, user

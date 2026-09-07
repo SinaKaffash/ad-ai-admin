@@ -21,6 +21,48 @@ function Test-LocalPort {
     return $null -ne (Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
 }
 
+# Make non-AD_OPS secret references available to child processes without putting
+# credentials in command lines. Existing process-level variables take precedence.
+Get-Content -LiteralPath (Join-Path $projectRoot ".env") | ForEach-Object {
+    if ($_ -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+        $name = $Matches[1]
+        $value = $Matches[2]
+        if (-not [Environment]::GetEnvironmentVariable($name, "Process")) {
+            [Environment]::SetEnvironmentVariable($name, $value, "Process")
+        }
+    }
+}
+
+function Wait-LocalListener {
+    param(
+        [int]$Port,
+        [int]$TimeoutSeconds = 15
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $listener = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($null -ne $listener) {
+            return $listener
+        }
+
+        # Some Windows installations do not surface newly-created listeners through
+        # Get-NetTCPConnection, even though netstat and HTTP clients can see them.
+        $netstatPattern = "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+(\d+)\s*$"
+        $netstatListener = netstat -ano | Select-String -Pattern $netstatPattern |
+            Select-Object -First 1
+        if ($null -ne $netstatListener) {
+            return [pscustomobject]@{
+                OwningProcess = [int]$netstatListener.Matches[0].Groups[1].Value
+            }
+        }
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $deadline)
+
+    throw "Process did not start listening on http://127.0.0.1:$Port within $TimeoutSeconds seconds."
+}
+
 function Start-LocalProcess {
     param(
         [string]$Name,
@@ -40,9 +82,11 @@ function Start-LocalProcess {
     $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList `
         -WorkingDirectory $WorkingDirectory -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    $record = "$($process.Id)|$($process.StartTime.ToUniversalTime().Ticks)"
+    $listener = Wait-LocalListener -Port $Port
+    $listenerProcess = Get-Process -Id $listener.OwningProcess -ErrorAction Stop
+    $record = "$($listenerProcess.Id)|$($listenerProcess.StartTime.ToUniversalTime().Ticks)"
     Set-Content -LiteralPath (Join-Path $runDirectory "$Name.pid") -Value $record
-    Write-Host "Started $Name (PID $($process.Id)); logs: $stderr"
+    Write-Host "Started $Name (PID $($listenerProcess.Id)); logs: $stderr"
 }
 
 Start-LocalProcess -Name "api" -FilePath $python `

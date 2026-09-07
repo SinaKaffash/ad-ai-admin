@@ -154,10 +154,19 @@ class NoteView:
 
 
 @dataclass(frozen=True, slots=True)
+class AiDraftView:
+    id: UUID
+    text: str
+    state: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationDetail:
     summary: ConversationSummary
     messages: tuple[MessageView, ...]
     notes: tuple[NoteView, ...]
+    ai_drafts: tuple[AiDraftView, ...]
     next_cursor: UUID | None
 
 

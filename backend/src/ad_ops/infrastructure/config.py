@@ -8,6 +8,7 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["development", "test", "production"]
+AiProvider = Literal["disabled", "openrouter"]
 
 
 class Settings(BaseSettings):
@@ -46,6 +47,10 @@ class Settings(BaseSettings):
     telegram_api_base_url: str = "https://api.telegram.org"
     telegram_http_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
     telegram_webhook_max_bytes: int = Field(default=262_144, ge=1024, le=1_048_576)
+    ai_provider: AiProvider = "disabled"
+    ai_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    ai_api_key_secret_ref: str = "env:OPENROUTER_API_KEY"
+    ai_http_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
     session_ttl_seconds: int = Field(default=43_200, ge=900, le=604_800)
     session_cookie_name: str = "ad_ops_session"
     csrf_cookie_name: str = "ad_ops_csrf"
@@ -111,6 +116,16 @@ class Settings(BaseSettings):
     def validate_hmac_key_length(cls, value: SecretStr) -> SecretStr:
         if len(value.get_secret_value().encode()) < 32:
             raise ValueError("HMAC keys must contain at least 32 bytes")
+        return value
+
+    @field_validator("ai_api_key_secret_ref")
+    @classmethod
+    def validate_ai_secret_reference(cls, value: str) -> str:
+        name = value.removeprefix("env:")
+        if not value.startswith("env:") or not name or not name.replace("_", "A").isalnum():
+            raise ValueError("ai_api_key_secret_ref must use env:VARIABLE_NAME")
+        if name.upper() != name:
+            raise ValueError("ai_api_key_secret_ref variable name must be uppercase")
         return value
 
     @model_validator(mode="after")

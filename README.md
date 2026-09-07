@@ -4,7 +4,7 @@ Production-oriented, Telegram-first advertising operations MVP. The repository i
 domain-oriented modular monolith. The current implementation includes organizations, secure
 sessions, policy-based RBAC, versioned channel catalog, PostgreSQL-authoritative slot inventory,
 Telegram Business messaging, human-controlled commercial workflows, and a structured AI
-decision runtime that produces drafts only.
+decision runtime with an optional OpenRouter adapter and policy-gated delivery.
 
 ## Services
 
@@ -228,8 +228,9 @@ Set-Location ..
 ```
 
 The dashboard renders only backend conversation data and contains no fake operational records.
-It expects an existing authenticated session; a dedicated dashboard login screen remains outside
-this milestone.
+Open `/login` to create an application-owned session using an organization slug, email, and
+password. Unauthenticated dashboard visits redirect there automatically; the sidebar exposes
+the active organization and a CSRF-protected sign-out action.
 
 ## Configuration and logs
 

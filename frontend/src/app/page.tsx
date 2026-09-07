@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 
-import { inboxViewState } from "./inbox-state";
+import { apiErrorMessage, csrfToken, type Principal } from "./auth";
 import { CommercialQueues, type CommercialSection } from "./commercial-queues";
+import { inboxViewState } from "./inbox-state";
 
 type Mode = "AI_ACTIVE" | "AI_DRAFT_ONLY" | "HUMAN_ACTIVE" | "PAUSED" | "CLOSED";
 type Conversation = {
@@ -22,94 +24,109 @@ type Message = {
   text: string | null;
   deleted_at: string | null;
 };
+type AiDraft = { id: string; text: string; state: string; created_at: string };
 
 const modes: Mode[] = ["AI_ACTIVE", "AI_DRAFT_ONLY", "HUMAN_ACTIVE", "PAUSED", "CLOSED"];
 
-function csrfToken() {
-  return document.cookie
-    .split("; ")
-    .find((item) => item.startsWith("ad_ops_csrf="))
-    ?.split("=")[1];
-}
-
 export default function Inbox() {
+  const router = useRouter();
+  const [principal, setPrincipal] = useState<Principal | null>(null);
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [section, setSection] = useState<"inbox" | CommercialSection>("inbox");
   const [items, setItems] = useState<Conversation[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [aiDrafts, setAiDrafts] = useState<AiDraft[]>([]);
+  const [replyText, setReplyText] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const requireLogin = useCallback(() => router.replace("/login"), [router]);
+
+  const checkSession = useCallback(async () => {
+    setCheckingSession(true);
+    setSessionError(null);
+    try {
+      const response = await fetch("/backend/v1/auth/me", { credentials: "include", cache: "no-store" });
+      if (response.status === 401) {
+        requireLogin();
+        return;
+      }
+      if (!response.ok) throw new Error(await apiErrorMessage(response, "Session verification failed."));
+      setPrincipal((await response.json()) as Principal);
+    } catch (reason) {
+      setSessionError(reason instanceof Error ? reason.message : "Session verification failed.");
+    } finally {
+      setCheckingSession(false);
+    }
+  }, [requireLogin]);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const response = await fetch("/backend/v1/conversations?assignment=mine", {
-        credentials: "include",
-        cache: "no-store",
-      });
-      if (!response.ok) {
-        throw new Error(response.status === 401 ? "Sign in required" : "Inbox unavailable");
+      const response = await fetch("/backend/v1/conversations?assignment=mine", { credentials: "include", cache: "no-store" });
+      if (response.status === 401) {
+        requireLogin();
+        return;
       }
+      if (!response.ok) throw new Error(await apiErrorMessage(response, "Inbox unavailable."));
       const data = (await response.json()) as { items: Conversation[] };
       setItems(data.items);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Inbox unavailable");
+      setError(reason instanceof Error ? reason.message : "Inbox unavailable.");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [requireLogin]);
 
   useEffect(() => {
-    let cancelled = false;
-    void fetch("/backend/v1/conversations?assignment=mine", {
-      credentials: "include",
-      cache: "no-store",
-    })
-      .then(async (response) => {
-        if (!response.ok) {
-          throw new Error(response.status === 401 ? "Sign in required" : "Inbox unavailable");
-        }
-        return (await response.json()) as { items: Conversation[] };
-      })
-      .then((data) => {
-        if (!cancelled) setItems(data.items);
-      })
-      .catch((reason: unknown) => {
-        if (!cancelled) {
-          setError(reason instanceof Error ? reason.message : "Inbox unavailable");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+    void Promise.resolve().then(checkSession);
+  }, [checkSession]);
+  useEffect(() => {
+    if (principal) void Promise.resolve().then(load);
+  }, [load, principal]);
+
+  async function logout() {
+    setSaving(true);
+    setError(null);
+    try {
+      const response = await fetch("/backend/v1/auth/logout", {
+        method: "POST",
+        credentials: "include",
+        headers: { "X-CSRF-Token": csrfToken() ?? "" },
       });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+      if (!response.ok && response.status !== 401) throw new Error(await apiErrorMessage(response, "Sign out failed."));
+      router.replace("/login");
+      router.refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Sign out failed.");
+    } finally {
+      setSaving(false);
+    }
+  }
 
   async function openConversation(id: string) {
     setSelected(id);
     setError(null);
     try {
-      const response = await fetch(`/backend/v1/conversations/${id}`, {
-        credentials: "include",
-        cache: "no-store",
-      });
-      if (!response.ok) throw new Error("Conversation unavailable");
-      const data = (await response.json()) as { messages: Message[] };
+      const response = await fetch(`/backend/v1/conversations/${id}`, { credentials: "include", cache: "no-store" });
+      if (response.status === 401) { requireLogin(); return; }
+      if (!response.ok) throw new Error(await apiErrorMessage(response, "Conversation unavailable."));
+      const data = (await response.json()) as { messages: Message[]; ai_drafts: AiDraft[] };
       setMessages(data.messages);
-      await fetch(`/backend/v1/conversations/${id}/read`, {
+      setAiDrafts(data.ai_drafts);
+      const readResponse = await fetch(`/backend/v1/conversations/${id}/read`, {
         method: "POST",
         credentials: "include",
-        headers: { "X-CSRF-Token": decodeURIComponent(csrfToken() ?? "") },
+        headers: { "X-CSRF-Token": csrfToken() ?? "" },
       });
-      setItems((current) =>
-        current.map((item) => (item.id === id ? { ...item, unread: false } : item)),
-      );
+      if (!readResponse.ok) throw new Error(await apiErrorMessage(readResponse, "Could not mark conversation read."));
+      setItems((current) => current.map((item) => item.id === id ? { ...item, unread: false } : item));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Conversation unavailable");
+      setError(reason instanceof Error ? reason.message : "Conversation unavailable.");
     }
   }
 
@@ -117,60 +134,80 @@ export default function Inbox() {
     setSaving(true);
     setError(null);
     const takeover = mode === "HUMAN_ACTIVE";
-    const release =
-      conversation.mode === "HUMAN_ACTIVE" &&
-      (mode === "AI_ACTIVE" || mode === "AI_DRAFT_ONLY");
+    const release = conversation.mode === "HUMAN_ACTIVE" && (mode === "AI_ACTIVE" || mode === "AI_DRAFT_ONLY");
     try {
       const response = await fetch(
-        takeover
-          ? `/backend/v1/conversations/${conversation.id}/takeover`
-          : release
-            ? `/backend/v1/conversations/${conversation.id}/release`
-          : `/backend/v1/conversations/${conversation.id}/mode`,
+        takeover ? `/backend/v1/conversations/${conversation.id}/takeover` : release ? `/backend/v1/conversations/${conversation.id}/release` : `/backend/v1/conversations/${conversation.id}/mode`,
         {
           method: takeover || release ? "POST" : "PUT",
           credentials: "include",
-          headers: {
-            "Content-Type": "application/json",
-            "X-CSRF-Token": decodeURIComponent(csrfToken() ?? ""),
-          },
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() ?? "" },
           body: takeover ? undefined : JSON.stringify({ mode }),
         },
       );
-      if (!response.ok) throw new Error("Mode change was rejected");
+      if (response.status === 401) { requireLogin(); return; }
+      if (!response.ok) throw new Error(await apiErrorMessage(response, "Mode change was rejected."));
       const result = (await response.json()) as { mode: Mode; version: number };
-      setItems((current) =>
-        current.map((item) =>
-          item.id === conversation.id
-            ? { ...item, mode: result.mode, version: result.version }
-            : item,
-        ),
-      );
+      setItems((current) => current.map((item) => item.id === conversation.id ? { ...item, mode: result.mode, version: result.version } : item));
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Mode change failed");
+      setError(reason instanceof Error ? reason.message : "Mode change failed.");
     } finally {
       setSaving(false);
     }
   }
 
+  if (checkingSession) return <main className="centered-page"><div className="state-panel" role="status">Checking your session…</div></main>;
+  if (sessionError) return <main className="centered-page"><div className="state-panel error" role="alert"><h1>Control Desk is unavailable</h1><p>{sessionError}</p><button onClick={checkSession}>Try again</button></div></main>;
+  if (!principal) return <main className="centered-page"><div className="state-panel" role="status">Opening sign in…</div></main>;
+
   const view = inboxViewState({ loading, error, count: items.length });
   const active = items.find((item) => item.id === selected) ?? null;
+
+  async function sendReply(text: string) {
+    if (!selected || !text.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const response = await fetch(`/backend/v1/conversations/${selected}/replies`, {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken() ?? "",
+          "Idempotency-Key": crypto.randomUUID(),
+        },
+        body: JSON.stringify({ text: text.trim() }),
+      });
+      if (!response.ok) throw new Error(await apiErrorMessage(response, "Reply could not be sent."));
+      setReplyText("");
+      await openConversation(selected);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Reply could not be sent.");
+    } finally {
+      setSaving(false);
+    }
+  }
 
   return (
     <main className="workspace">
       <aside className="sidebar" aria-label="Workspace navigation">
         <div><p className="eyebrow">Ad operations</p><h1>Control desk</h1></div>
-        <nav aria-label="Dashboard sections"><ul><li><button onClick={() => setSection("inbox")}>Inbox</button></li><li><button onClick={() => setSection("sales")}>Sales</button></li><li><button onClick={() => setSection("finance")}>Finance review</button></li><li><button onClick={() => setSection("approvals")}>Approvals</button></li></ul></nav>
-        <p className="phase-label">Human-operated commercial workflow</p>
+        <nav aria-label="Dashboard sections"><ul>
+          <li className={section === "inbox" ? "active" : undefined}><button onClick={() => setSection("inbox")}>Inbox</button></li>
+          <li className={section === "sales" ? "active" : undefined}><button onClick={() => setSection("sales")}>Sales</button></li>
+          <li className={section === "finance" ? "active" : undefined}><button onClick={() => setSection("finance")}>Finance review</button></li>
+          <li className={section === "approvals" ? "active" : undefined}><button onClick={() => setSection("approvals")}>Approvals</button></li>
+        </ul></nav>
+        <div className="account-panel"><strong>{principal.display_name}</strong><span>{principal.organization_name}</span><button onClick={logout} disabled={saving}>Sign out</button></div>
       </aside>
-      {section !== "inbox" ? <CommercialQueues key={section} section={section} /> : <section className="content">
+      {section !== "inbox" ? <CommercialQueues key={section} section={section} onUnauthorized={requireLogin} /> : <section className="content">
         <header className="topbar"><div><p className="eyebrow">Assigned conversations</p><h2>Inbox</h2></div><button className="refresh" onClick={load}>Refresh</button></header>
         {view === "loading" && <div className="state-panel" role="status">Loading assigned conversations…</div>}
         {view === "error" && <div className="state-panel error" role="alert"><h3>Inbox could not be loaded</h3><p>{error}</p><button onClick={load}>Try again</button></div>}
-        {view === "empty" && <div className="state-panel"><h3>No assigned conversations</h3><p>New assignments will appear here. No sample customer data is shown.</p></div>}
+        {view === "empty" && <div className="state-panel success"><h3>You’re signed in</h3><p>There are no conversations assigned to you yet. New Telegram conversations will appear here after they are assigned to your account.</p><span className="connection-status">Inbox connected</span></div>}
         {view === "ready" && <div className="inbox-grid">
           <ul className="conversation-list" aria-label="Assigned conversations">{items.map((conversation) => <li key={conversation.id}><button className={selected === conversation.id ? "conversation active" : "conversation"} onClick={() => openConversation(conversation.id)}><span><strong>{conversation.customer?.display_name ?? "Telegram customer"}</strong>{conversation.unread && <i aria-label="Unread" />}</span><small>{conversation.mode.replaceAll("_", " ")}</small><p>{conversation.last_message_preview ?? "No message preview"}</p></button></li>)}</ul>
-          <section className="thread" aria-label="Conversation detail">{!active ? <div className="thread-empty">Select a conversation</div> : <><header><div><h3>{active.customer?.display_name ?? "Telegram customer"}</h3><p>Version {active.version} · {active.assignment?.display_name ?? "Unassigned"}</p></div></header><div className="mode-controls" aria-label="Conversation mode">{modes.map((mode) => <button key={mode} disabled={saving || active.mode === mode} onClick={() => setMode(active, mode)}>{mode.replaceAll("_", " ")}</button>)}</div><ol className="messages">{messages.map((message) => <li key={message.id} className={message.direction.toLowerCase()}><small>{message.direction} · revision {message.revision}</small><p>{message.deleted_at ? "Message deleted" : message.text ?? "Unsupported message"}</p></li>)}</ol></>}</section>
+          <section className="thread" aria-label="Conversation detail">{!active ? <div className="thread-empty">Select a conversation</div> : <><header><div><h3>{active.customer?.display_name ?? "Telegram customer"}</h3><p>Version {active.version} · {active.assignment?.display_name ?? "Unassigned"}</p></div></header><div className="mode-controls" aria-label="Conversation mode">{modes.map((mode) => <button key={mode} disabled={saving || active.mode === mode} onClick={() => setMode(active, mode)}>{mode.replaceAll("_", " ")}</button>)}</div><ol className="messages">{messages.map((message) => <li key={message.id} className={message.direction.toLowerCase()}><small>{message.direction} · revision {message.revision}</small><p>{message.deleted_at ? "Message deleted" : message.text ?? "Unsupported message"}</p></li>)}</ol>{aiDrafts.length > 0 && <section className="ai-drafts"><h4>AI drafts</h4>{aiDrafts.map((draft) => <article key={draft.id}><small>{draft.state.replaceAll("_", " ")}</small><p>{draft.text}</p><button disabled={saving} onClick={() => setReplyText(draft.text)}>Use draft</button></article>)}</section>}<form className="reply-composer" onSubmit={(event) => { event.preventDefault(); void sendReply(replyText); }}><textarea aria-label="Reply" value={replyText} onChange={(event) => setReplyText(event.target.value)} placeholder="Write or edit a reply" maxLength={4096} /><button type="submit" disabled={saving || !replyText.trim()}>Send to Telegram</button></form></>}</section>
         </div>}
       </section>}
     </main>

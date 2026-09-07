@@ -79,10 +79,18 @@ class NoteResponse(BaseModel):
     created_at: datetime
 
 
+class AiDraftResponse(BaseModel):
+    id: UUID
+    text: str
+    state: str
+    created_at: datetime
+
+
 class ConversationDetailResponse(BaseModel):
     summary: ConversationResponse
     messages: list[MessageResponse]
     notes: list[NoteResponse]
+    ai_drafts: list[AiDraftResponse]
     next_cursor: UUID | None
 
 

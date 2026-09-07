@@ -34,6 +34,7 @@ from ad_ops.domains.ai_runtime.entities import (
 from ad_ops.domains.audit.persistence import AuditEventRecord
 from ad_ops.domains.catalog.persistence import MessagingAccountRecord
 from ad_ops.domains.conversations.entities import (
+    AiDraftView,
     AiSendDecision,
     AssignmentView,
     ConnectionChanged,
@@ -1141,6 +1142,17 @@ class SqlAlchemyConversationUnitOfWork:
                 .order_by(InternalNoteRecord.created_at.desc())
             )
         ).all()
+        ai_drafts = (
+            await self.session.scalars(
+                select(PendingAiResponseRecord)
+                .where(
+                    PendingAiResponseRecord.conversation_id == conversation.id,
+                    PendingAiResponseRecord.state.in_(("DRAFT_ONLY", "HUMAN_REVIEW")),
+                )
+                .order_by(PendingAiResponseRecord.created_at.desc())
+                .limit(10)
+            )
+        ).all()
         self._audit(
             organization_id,
             user_id,
@@ -1154,6 +1166,9 @@ class SqlAlchemyConversationUnitOfWork:
             await self._summary(conversation, user_id),
             messages,
             tuple(self._note_view(note) for note in notes),
+            tuple(
+                AiDraftView(item.id, item.text, item.state, item.created_at) for item in ai_drafts
+            ),
             page_rows[-1].id if len(rows) > limit else None,
         )
 
@@ -1429,7 +1444,10 @@ class SqlAlchemyConversationUnitOfWork:
             .with_for_update()
         )
         failure = None
-        if conversation.mode != ConversationMode.AI_ACTIVE.value:
+        if conversation.mode not in {
+            ConversationMode.AI_ACTIVE.value,
+            ConversationMode.AI_DRAFT_ONLY.value,
+        }:
             failure = "AI_CONTROL_LOST"
         elif conversation.version != response.generated_for_version:
             failure = "AI_RESPONSE_STALE"

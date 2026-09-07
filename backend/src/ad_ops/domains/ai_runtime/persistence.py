@@ -30,6 +30,7 @@ from ad_ops.domains.ai_runtime.autonomy import (
     AutonomyReviewContext,
 )
 from ad_ops.domains.ai_runtime.drafting import DecisionTrace
+from ad_ops.domains.ai_runtime.generation import DraftInput, PendingDraft
 from ad_ops.domains.ai_runtime.prompts import PromptVersion
 from ad_ops.domains.ai_runtime.tools import ToolExecutionContext
 from ad_ops.domains.ai_runtime.workflow import (
@@ -46,6 +47,8 @@ from ad_ops.domains.conversations.entities import ConversationMode
 from ad_ops.domains.conversations.persistence import (
     ConversationRecord,
     CustomerRecord,
+    MessageRecord,
+    MessageRevisionRecord,
     PendingAiResponseRecord,
 )
 from ad_ops.domains.identity.entities import Principal
@@ -350,6 +353,88 @@ class SqlAlchemyDecisionTraceStore:
                     safe_error_type=trace.safe_error_type,
                     created_at=trace.created_at,
                 )
+            )
+
+
+class SqlAlchemyDraftInputRepository:
+    def __init__(self, session_factory: SessionFactory) -> None:
+        self._sessions = session_factory
+
+    async def awaiting(self, limit: int) -> tuple[PendingDraft, ...]:
+        async with self._sessions() as session:
+            rows = (
+                await session.execute(
+                    select(
+                        PendingAiResponseRecord.id,
+                        PendingAiResponseRecord.organization_id,
+                    )
+                    .where(PendingAiResponseRecord.state == "AWAITING_POLICY")
+                    .order_by(PendingAiResponseRecord.created_at)
+                    .limit(limit)
+                )
+            ).all()
+        return tuple(
+            PendingDraft(response_id=row.id, organization_id=row.organization_id) for row in rows
+        )
+
+    async def load(self, item: PendingDraft) -> DraftInput | None:
+        async with self._sessions() as session:
+            joined = (
+                await session.execute(
+                    select(PendingAiResponseRecord, ConversationRecord, MessagingAccountRecord)
+                    .join(
+                        ConversationRecord,
+                        ConversationRecord.id == PendingAiResponseRecord.conversation_id,
+                    )
+                    .join(
+                        MessagingAccountRecord,
+                        MessagingAccountRecord.id == ConversationRecord.account_id,
+                    )
+                    .where(
+                        PendingAiResponseRecord.id == item.response_id,
+                        PendingAiResponseRecord.organization_id == item.organization_id,
+                        PendingAiResponseRecord.state == "AWAITING_POLICY",
+                    )
+                )
+            ).one_or_none()
+            if joined is None:
+                return None
+            response, conversation, account = joined
+            rows = (
+                await session.execute(
+                    select(MessageRecord.direction, MessageRevisionRecord.text)
+                    .join(
+                        MessageRevisionRecord,
+                        (MessageRevisionRecord.message_id == MessageRecord.id)
+                        & (MessageRevisionRecord.revision_number == MessageRecord.current_revision),
+                    )
+                    .where(
+                        MessageRecord.conversation_id == conversation.id,
+                        MessageRecord.deleted_at.is_(None),
+                        MessageRevisionRecord.text.is_not(None),
+                    )
+                    .order_by(MessageRecord.created_at.desc())
+                    .limit(12)
+                )
+            ).all()
+            chronological = tuple((row.direction, row.text) for row in reversed(rows) if row.text)
+            source_text = await session.scalar(
+                select(MessageRevisionRecord.text).where(
+                    MessageRevisionRecord.message_id == response.source_message_id,
+                    MessageRevisionRecord.revision_number == response.source_message_revision,
+                )
+            )
+            if not source_text:
+                return None
+            return DraftInput(
+                response_id=response.id,
+                organization_id=response.organization_id,
+                conversation_id=conversation.id,
+                conversation_version=response.generated_for_version,
+                conversation_mode=conversation.mode,
+                account_name=account.name,
+                recent_messages=chronological,
+                customer_message=source_text,
             )
 
 

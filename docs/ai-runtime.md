@@ -51,13 +51,16 @@ error code/type. It stores a SHA-256 context fingerprint instead of raw context 
 No receipt data or secrets are recorded by the runtime.
 
 The deterministic fake provider maps the exact current-batch section to fixed JSON and performs no
-network calls. Evaluation fixtures cover ordinary questions, missing campaign fields, discount
+network calls. An optional OpenRouter adapter requests strict JSON Schema output when the selected
+model supports it and otherwise relies on the same fail-closed Pydantic validation boundary.
+Configure it with `AD_OPS_AI_PROVIDER=openrouter`, `AD_OPS_AI_MODEL`, and an `env:` secret
+reference in `AD_OPS_AI_API_KEY_SECRET_REF`. Evaluation fixtures cover ordinary questions, missing campaign fields, discount
 requests, receipt acknowledgment, payment disputes, prompt injection, unavailable slots, and
 explicit human requests.
 
 ## Fail-closed behavior
 
 Schema failures, unsupported claims, metadata mismatch, prompt injection, timeouts, and provider
-errors produce `human_review_required` with a fixed safe Persian message. Autonomous sending is
-hard-coded off. The current milestone intentionally provides no live provider adapter, automated
-tool loop, customer-send integration, or prompt administration endpoint.
+errors produce `human_review_required` with a fixed safe Persian message. Autonomous sending still
+passes through the independent policy gate and is disabled by default. The current milestone
+intentionally provides no automated tool loop or prompt administration endpoint.

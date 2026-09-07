@@ -5,7 +5,7 @@ import re
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Any, Protocol, TypeVar, cast
+from typing import Annotated, Any, Protocol, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
@@ -341,10 +341,9 @@ class NarrowToolExecutor:
             raise ApplicationError("AI_TOOL_SCOPE_INVALID", "The AI tool scope is invalid.", 409)
 
 
-ToolInputT = TypeVar("ToolInputT", bound=StrictToolInput)
-
-
-def _typed(value: StrictToolInput, expected: type[ToolInputT]) -> ToolInputT:
+def _typed[ToolInputT: StrictToolInput](
+    value: StrictToolInput, expected: type[ToolInputT]
+) -> ToolInputT:
     if not isinstance(value, expected):
         raise TypeError("validated tool input type mismatch")
     return value

@@ -6,8 +6,18 @@ from uuid import UUID
 from celery import Celery
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from ad_ops.domains.ai_runtime.autonomy import AutonomousMessagingService
+from ad_ops.domains.ai_runtime.drafting import DraftDecisionService
 from ad_ops.domains.ai_runtime.entities import DispatchWork
+from ad_ops.domains.ai_runtime.generation import DraftGenerationService
+from ad_ops.domains.ai_runtime.persistence import (
+    SqlAlchemyAutonomyUnitOfWork,
+    SqlAlchemyDecisionTraceStore,
+    SqlAlchemyDraftInputRepository,
+    SqlAlchemyPromptRegistry,
+)
 from ad_ops.domains.ai_runtime.policy import IntentDelayPolicy
+from ad_ops.domains.ai_runtime.provider import ProviderConfig
 from ad_ops.domains.ai_runtime.service import ResponseEngine
 from ad_ops.domains.conversations.persistence import SqlAlchemyConversationUnitOfWorkFactory
 from ad_ops.domains.publishing.persistence import SqlAlchemyPublishingUnitOfWorkFactory
@@ -15,6 +25,7 @@ from ad_ops.domains.publishing.service import OutboxDispatcher, PublicationConsu
 from ad_ops.entrypoints.event_loop import configure_asyncio_for_psycopg
 from ad_ops.infrastructure.config import get_settings
 from ad_ops.infrastructure.logging import configure_logging
+from ad_ops.infrastructure.openrouter import OpenRouterProvider
 from ad_ops.infrastructure.publishing import (
     SandboxPublishingAdapter,
     UnavailableProductionPublishingAdapter,
@@ -47,6 +58,10 @@ celery_app.conf.update(
         },
         "enqueue-due-responses": {
             "task": "ad_ops.enqueue_due_responses",
+            "schedule": 2.0,
+        },
+        "generate-awaiting-ai-drafts": {
+            "task": "ad_ops.generate_awaiting_ai_drafts",
             "schedule": 2.0,
         },
         "recover-stuck-response-sends": {
@@ -84,8 +99,9 @@ class _TelegramSender:
 
 async def _with_engine(operation: str, response_id: str | None = None):  # type: ignore[no-untyped-def]
     engine = create_async_engine(settings.database_url.get_secret_value(), pool_pre_ping=True)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
     factory = SqlAlchemyConversationUnitOfWorkFactory(
-        async_sessionmaker(engine, expire_on_commit=False),
+        sessions,
         quiet_window_seconds=settings.inbound_quiet_window_seconds,
         max_aggregation_seconds=settings.inbound_max_aggregation_seconds,
         response_max_attempts=settings.response_max_attempts,
@@ -100,6 +116,30 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
     try:
         if operation == "materialize":
             return await service.materialize_due_batches()
+        if operation == "generate":
+            if settings.ai_provider == "disabled":
+                return ()
+            secret = EnvironmentSecretResolver().resolve(settings.ai_api_key_secret_ref)
+            provider = OpenRouterProvider(
+                secret,
+                timeout_seconds=settings.ai_http_timeout_seconds,
+            )
+            decisions = DraftDecisionService(
+                provider,
+                SqlAlchemyPromptRegistry(sessions),
+                SqlAlchemyDecisionTraceStore(sessions),
+                ProviderConfig(
+                    provider=settings.ai_provider,
+                    model=settings.ai_model,
+                    config_version="openrouter-v1",
+                ),
+            )
+            generator = DraftGenerationService(
+                SqlAlchemyDraftInputRepository(sessions),
+                decisions,
+                AutonomousMessagingService(lambda: SqlAlchemyAutonomyUnitOfWork(sessions)),
+            )
+            return await generator.generate_awaiting()
         if operation == "due":
             return await service.due_response_ids()
         if operation == "recover":
@@ -115,6 +155,11 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
 @celery_app.task(name="ad_ops.materialize_due_batches", ignore_result=True)
 def materialize_due_batches() -> None:
     asyncio.run(_with_engine("materialize"))
+
+
+@celery_app.task(name="ad_ops.generate_awaiting_ai_drafts", ignore_result=True)
+def generate_awaiting_ai_drafts() -> None:
+    asyncio.run(_with_engine("generate"))
 
 
 @celery_app.task(name="ad_ops.enqueue_due_responses", ignore_result=True)
