@@ -1,0 +1,11 @@
+Single-database Alembic migration environment for the modular monolith.
+
+Migration 0001 is the intentionally schema-empty baseline. Migration 0002 owns the organization,
+identity, RBAC, session, and audit tables for the identity milestone. Future domains should add
+focused revisions rather than modifying applied migrations.
+
+Migration 0003 adds tenant-owned messaging accounts and channels plus immutable published catalog
+versions, normalized eligibility rules, and content constraints.
+
+Migration 0004 adds slots, expiring holds, reservations, blocks, and the single-claim table used
+as the PostgreSQL concurrency backstop.

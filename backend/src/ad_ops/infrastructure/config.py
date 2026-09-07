@@ -1,0 +1,160 @@
+"""Validated process configuration loaded from environment variables."""
+
+from functools import lru_cache
+from typing import Literal, Self
+from urllib.parse import parse_qs, urlparse
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+Environment = Literal["development", "test", "production"]
+
+
+class Settings(BaseSettings):
+    """Settings common to all backend process entry points.
+
+    Connection URLs are secret values so their representations cannot disclose credentials.
+    Every dependency is required because every deployed process uses the same validated
+    configuration contract, even when it does not connect until readiness or task execution.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="AD_OPS_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    environment: Environment = "development"
+    service_name: str = "ad-ops"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+
+    database_url: SecretStr
+    rabbitmq_url: SecretStr
+    redis_url: SecretStr
+
+    s3_endpoint_url: str
+    s3_region: str = "us-east-1"
+    s3_bucket: str
+    s3_access_key: SecretStr
+    s3_secret_key: SecretStr
+
+    session_hmac_key: SecretStr
+    audit_hash_key: SecretStr
+    telegram_webhook_hmac_key: SecretStr
+    telegram_api_base_url: str = "https://api.telegram.org"
+    telegram_http_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
+    telegram_webhook_max_bytes: int = Field(default=262_144, ge=1024, le=1_048_576)
+    session_ttl_seconds: int = Field(default=43_200, ge=900, le=604_800)
+    session_cookie_name: str = "ad_ops_session"
+    csrf_cookie_name: str = "ad_ops_csrf"
+    session_cookie_secure: bool = True
+    inventory_hold_ttl_seconds: int = Field(default=900, ge=60, le=86_400)
+    inbound_quiet_window_seconds: int = Field(default=12, ge=1, le=45)
+    inbound_max_aggregation_seconds: int = Field(default=45, ge=1, le=45)
+    response_max_attempts: int = Field(default=3, ge=1, le=10)
+    response_retry_base_seconds: int = Field(default=5, ge=1, le=300)
+    response_retry_cap_seconds: int = Field(default=300, ge=1, le=3600)
+    response_sending_timeout_seconds: int = Field(default=120, ge=30, le=900)
+    receipt_max_bytes: int = Field(default=5_242_880, ge=1024, le=20_971_520)
+    receipt_access_ttl_seconds: int = Field(default=300, ge=30, le=900)
+    production_publishing_enabled: bool = False
+    publication_max_attempts: int = Field(default=5, ge=1, le=20)
+    publication_retry_base_seconds: int = Field(default=5, ge=1, le=300)
+    publication_retry_cap_seconds: int = Field(default=300, ge=1, le=3600)
+
+    readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=10)
+
+    @field_validator("database_url")
+    @classmethod
+    def validate_database_url(cls, value: SecretStr) -> SecretStr:
+        url = value.get_secret_value()
+        if not url.startswith(("postgresql+psycopg://", "postgresql+asyncpg://")):
+            raise ValueError("database_url must use an async PostgreSQL SQLAlchemy driver")
+        return value
+
+    @field_validator("rabbitmq_url")
+    @classmethod
+    def validate_rabbitmq_url(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().startswith(("amqp://", "amqps://")):
+            raise ValueError("rabbitmq_url must use amqp or amqps")
+        return value
+
+    @field_validator("redis_url")
+    @classmethod
+    def validate_redis_url(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().startswith(("redis://", "rediss://")):
+            raise ValueError("redis_url must use redis or rediss")
+        return value
+
+    @field_validator("s3_endpoint_url")
+    @classmethod
+    def validate_s3_endpoint(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("s3_endpoint_url must be an absolute HTTP(S) URL")
+        return value.rstrip("/")
+
+    @field_validator("s3_bucket")
+    @classmethod
+    def validate_s3_bucket(cls, value: str) -> str:
+        if not 3 <= len(value) <= 63 or not all(
+            character.islower() or character.isdigit() or character in {"-", "."}
+            for character in value
+        ):
+            raise ValueError("s3_bucket must be a valid lowercase S3 bucket name")
+        return value
+
+    @field_validator("session_hmac_key", "audit_hash_key", "telegram_webhook_hmac_key")
+    @classmethod
+    def validate_hmac_key_length(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value().encode()) < 32:
+            raise ValueError("HMAC keys must contain at least 32 bytes")
+        return value
+
+    @model_validator(mode="after")
+    def reject_unsafe_production_values(self) -> Self:
+        if self.inbound_quiet_window_seconds > self.inbound_max_aggregation_seconds:
+            raise ValueError("quiet window cannot exceed maximum aggregation")
+        if self.response_retry_base_seconds > self.response_retry_cap_seconds:
+            raise ValueError("retry base cannot exceed retry cap")
+        if self.publication_retry_base_seconds > self.publication_retry_cap_seconds:
+            raise ValueError("publication retry base cannot exceed retry cap")
+        if self.environment != "production":
+            return self
+
+        secrets = (
+            self.database_url.get_secret_value(),
+            self.rabbitmq_url.get_secret_value(),
+            self.redis_url.get_secret_value(),
+            self.s3_access_key.get_secret_value(),
+            self.s3_secret_key.get_secret_value(),
+            self.session_hmac_key.get_secret_value(),
+            self.audit_hash_key.get_secret_value(),
+            self.telegram_webhook_hmac_key.get_secret_value(),
+        )
+        if any("replace-with" in secret.lower() for secret in secrets):
+            raise ValueError("placeholder credentials are forbidden in production")
+        if not self.s3_endpoint_url.startswith("https://"):
+            raise ValueError("production S3 endpoints must use HTTPS")
+        database_query = parse_qs(urlparse(self.database_url.get_secret_value()).query)
+        database_tls = database_query.get("sslmode", database_query.get("ssl", []))
+        if database_tls != ["verify-full"]:
+            raise ValueError("production PostgreSQL must use sslmode=verify-full")
+        if not self.rabbitmq_url.get_secret_value().startswith("amqps://"):
+            raise ValueError("production RabbitMQ must use AMQPS")
+        if not self.redis_url.get_secret_value().startswith("rediss://"):
+            raise ValueError("production Redis must use TLS")
+        if not self.session_cookie_secure:
+            raise ValueError("production session cookies must be secure")
+        if not self.telegram_api_base_url.startswith("https://"):
+            raise ValueError("production Telegram API endpoints must use HTTPS")
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return the process settings after one strict validation pass."""
+
+    return Settings()

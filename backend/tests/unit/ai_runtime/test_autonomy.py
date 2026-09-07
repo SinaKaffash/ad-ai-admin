@@ -1,0 +1,264 @@
+from datetime import UTC, datetime
+from typing import Self
+from uuid import UUID, uuid4
+
+import pytest
+
+from ad_ops.domains.ai_runtime.autonomy import (
+    AutonomousMessagingService,
+    AutonomyCandidate,
+    AutonomyDisposition,
+    AutonomyPolicyGate,
+    AutonomyReason,
+    AutonomyReviewContext,
+    EvidenceKind,
+    ToolEvidence,
+)
+from ad_ops.domains.ai_runtime.decision import (
+    ConversationalDecision,
+    DecisionIntent,
+    NextAction,
+    RiskLevel,
+)
+from ad_ops.domains.conversations.entities import ConversationMode
+from ad_ops.infrastructure.autonomy_metrics import InMemoryAutonomyMetrics
+
+NOW = datetime(2026, 9, 7, tzinfo=UTC)
+
+
+def decision(
+    intent: DecisionIntent,
+    message: str,
+    *,
+    action: NextAction = NextAction.ANSWER,
+    risk: RiskLevel = RiskLevel.LOW,
+    confidence: float = 0.96,
+    human: bool = False,
+    missing: tuple[str, ...] = (),
+) -> ConversationalDecision:
+    return ConversationalDecision(
+        intent=intent,
+        confidence=confidence,
+        extracted_requirements={},
+        missing_fields=list(missing),
+        next_action=action,
+        requested_tool=None,
+        requires_human=human,
+        risk_level=risk,
+        customer_message=message,
+    )
+
+
+def evidence(kind: EvidenceKind, text: str) -> ToolEvidence:
+    source = {
+        EvidenceKind.APPROVED_FAQ: "lookup_approved_knowledge",
+        EvidenceKind.ELIGIBLE_PLANS: "get_eligible_plans",
+        EvidenceKind.RECEIPT_RECEIVED: "attach_receipt",
+        EvidenceKind.ORDER_STATUS: "lookup_status",
+    }[kind]
+    return ToolEvidence(
+        kind=kind,
+        source_tool=source,
+        source_version="snapshot-7",
+        customer_safe_text=text,
+    )
+
+
+def candidate(
+    value: ConversationalDecision, evidence_items: tuple[ToolEvidence, ...] = ()
+) -> AutonomyCandidate:
+    return AutonomyCandidate(
+        response_id=uuid4(),
+        organization_id=ORG_ID,
+        conversation_id=CONVERSATION_ID,
+        conversation_version=4,
+        decision_run_id=uuid4(),
+        decision=value,
+        evidence=evidence_items,
+        model_latency_ms=42,
+        model_cost_minor_units=3,
+    )
+
+
+ORG_ID = uuid4()
+ACCOUNT_ID = uuid4()
+CUSTOMER_ID = uuid4()
+CONVERSATION_ID = uuid4()
+
+
+def context(**overrides: object) -> AutonomyReviewContext:
+    values: dict[str, object] = {
+        "organization_id": ORG_ID,
+        "account_id": ACCOUNT_ID,
+        "conversation_id": CONVERSATION_ID,
+        "customer_id": CUSTOMER_ID,
+        "conversation_version": 4,
+        "conversation_mode": ConversationMode.AI_ACTIVE,
+        "organization_enabled": True,
+        "account_enabled": True,
+        "rollout_percentage": 100,
+        "customer_allowlisted": False,
+    }
+    values.update(overrides)
+    return AutonomyReviewContext.model_validate(values)
+
+
+@pytest.mark.parametrize(
+    ("value", "proof"),
+    [
+        (decision(DecisionIntent.GREETING, "سلام، در خدمتم."), ()),
+        (
+            decision(DecisionIntent.ORDINARY_QUESTION, "ساعت کاری ما ۹ تا ۱۷ است."),
+            (evidence(EvidenceKind.APPROVED_FAQ, "ساعت کاری ما ۹ تا ۱۷ است."),),
+        ),
+        (
+            decision(
+                DecisionIntent.CAMPAIGN_REQUIREMENTS,
+                "لطفاً هدف کمپین را بفرمایید.",
+                action=NextAction.ASK_FOR_REQUIREMENTS,
+                missing=("objective",),
+            ),
+            (),
+        ),
+        (
+            decision(DecisionIntent.PLAN_EXPLANATION, "پلن پایه شامل یک نوبت نمایش است."),
+            (evidence(EvidenceKind.ELIGIBLE_PLANS, "پلن پایه شامل یک نوبت نمایش است."),),
+        ),
+        (
+            decision(
+                DecisionIntent.RECEIPT_ACKNOWLEDGMENT,
+                "رسید شما دریافت شد و برای بررسی مالی ارسال می‌شود.",
+                action=NextAction.ACKNOWLEDGE_RECEIPT,
+            ),
+            (
+                evidence(
+                    EvidenceKind.RECEIPT_RECEIVED,
+                    "رسید شما دریافت شد و برای بررسی مالی ارسال می‌شود.",
+                ),
+            ),
+        ),
+        (
+            decision(DecisionIntent.ORDER_STATUS, "وضعیت سفارش شما: در حال آماده‌سازی."),
+            (evidence(EvidenceKind.ORDER_STATUS, "وضعیت سفارش شما: در حال آماده‌سازی."),),
+        ),
+    ],
+)
+def test_exact_initial_allowlist_can_pass(value, proof) -> None:
+    result = AutonomyPolicyGate().evaluate(candidate(value, proof), context(), now=NOW)
+    assert result.disposition is AutonomyDisposition.AUTO_SEND
+    assert result.reason_codes == (AutonomyReason.ALLOWED,)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        decision(DecisionIntent.DISCOUNT_REQUEST, "درخواست تخفیف برای مدیر ارسال شد."),
+        decision(
+            DecisionIntent.PAYMENT_DISPUTE,
+            "موضوع پرداخت برای بررسی ارجاع شد.",
+            action=NextAction.HAND_OFF_TO_HUMAN,
+            risk=RiskLevel.HIGH,
+            human=True,
+        ),
+        decision(DecisionIntent.SLOT_AVAILABILITY, "جایگاه ساعت ۱۲ خالی است."),
+        decision(DecisionIntent.HUMAN_REVIEW, "تبلیغ شما تأیید و منتشر شد."),
+        decision(DecisionIntent.ORDINARY_QUESTION, "قیمت اختصاصی شما یک میلیون تومان است."),
+        decision(DecisionIntent.ORDINARY_QUESTION, "این جایگاه اکنون در دسترس است."),
+        decision(
+            DecisionIntent.RECEIPT_ACKNOWLEDGMENT,
+            "پرداخت شما تأیید شد.",
+            action=NextAction.ACKNOWLEDGE_RECEIPT,
+        ),
+    ],
+)
+def test_forbidden_categories_and_claims_never_auto_send(value) -> None:
+    proof = (evidence(EvidenceKind.APPROVED_FAQ, value.customer_message),)
+    result = AutonomyPolicyGate().evaluate(candidate(value, proof), context(), now=NOW)
+    assert result.disposition is not AutonomyDisposition.AUTO_SEND
+
+
+@pytest.mark.parametrize(
+    ("override", "reason"),
+    [
+        ({"organization_enabled": False}, AutonomyReason.ORGANIZATION_KILL_SWITCH),
+        ({"account_enabled": False}, AutonomyReason.ACCOUNT_KILL_SWITCH),
+        (
+            {"conversation_mode": ConversationMode.AI_DRAFT_ONLY},
+            AutonomyReason.CONVERSATION_NOT_AI_ACTIVE,
+        ),
+        ({"conversation_version": 5}, AutonomyReason.STALE_CONVERSATION_VERSION),
+        ({"rollout_percentage": 0}, AutonomyReason.ROLLOUT_NOT_ELIGIBLE),
+    ],
+)
+def test_authoritative_controls_fail_closed(override, reason) -> None:
+    result = AutonomyPolicyGate().evaluate(
+        candidate(decision(DecisionIntent.GREETING, "سلام، در خدمتم.")),
+        context(**override),
+        now=NOW,
+    )
+    assert result.disposition is AutonomyDisposition.DRAFT_ONLY
+    assert reason in result.reason_codes
+
+
+def test_customer_allowlist_overrides_zero_percentage_rollout() -> None:
+    result = AutonomyPolicyGate().evaluate(
+        candidate(decision(DecisionIntent.GREETING, "سلام، در خدمتم.")),
+        context(rollout_percentage=0, customer_allowlisted=True),
+        now=NOW,
+    )
+    assert result.allowed
+
+
+def test_low_confidence_and_evidence_mismatch_become_drafts() -> None:
+    text = "ساعت کاری ما ۹ تا ۱۷ است."
+    result = AutonomyPolicyGate().evaluate(
+        candidate(
+            decision(DecisionIntent.ORDINARY_QUESTION, text, confidence=0.5),
+            (evidence(EvidenceKind.APPROVED_FAQ, "متن دیگری"),),
+        ),
+        context(),
+        now=NOW,
+    )
+    assert result.disposition is AutonomyDisposition.DRAFT_ONLY
+    assert AutonomyReason.LOW_CONFIDENCE in result.reason_codes
+    assert AutonomyReason.TOOL_EVIDENCE_MISMATCH in result.reason_codes
+
+
+class FakeUow:
+    def __init__(self, review_context: AutonomyReviewContext) -> None:
+        self.review_context = review_context
+        self.applied = None
+        self.committed = False
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def load_review_context(
+        self, organization_id: UUID, response_id: UUID
+    ) -> AutonomyReviewContext:
+        return self.review_context
+
+    async def apply_autonomy_decision(self, request, result) -> None:
+        self.applied = (request, result)
+
+    async def commit(self) -> None:
+        self.committed = True
+
+
+@pytest.mark.asyncio
+async def test_service_persists_decision_and_records_bounded_metrics() -> None:
+    uow = FakeUow(context())
+    metrics = InMemoryAutonomyMetrics()
+    service = AutonomousMessagingService(lambda: uow, metrics=metrics)
+    result = await service.review(candidate(decision(DecisionIntent.GREETING, "سلام.")))
+
+    assert result.allowed
+    assert uow.applied is not None
+    assert uow.committed
+    snapshot = metrics.snapshot()
+    assert snapshot["autonomy.rate"] == 1.0
+    assert snapshot["autonomy.latency_ms.total"] == 42
+    assert snapshot["autonomy.cost_minor_units.total"] == 3

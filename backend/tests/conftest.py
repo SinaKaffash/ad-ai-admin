@@ -1,0 +1,67 @@
+import asyncio
+import sys
+from collections.abc import Iterator
+
+import pytest
+
+from ad_ops.infrastructure.config import Settings, get_settings
+
+if sys.platform == "win32":
+    # psycopg async does not support Windows' default ProactorEventLoop.
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+
+@pytest.fixture(autouse=True)
+def isolate_settings_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    for name in (
+        "AD_OPS_DATABASE_URL",
+        "AD_OPS_RABBITMQ_URL",
+        "AD_OPS_REDIS_URL",
+        "AD_OPS_S3_ENDPOINT_URL",
+        "AD_OPS_S3_BUCKET",
+        "AD_OPS_S3_ACCESS_KEY",
+        "AD_OPS_S3_SECRET_KEY",
+        "AD_OPS_SESSION_HMAC_KEY",
+        "AD_OPS_AUDIT_HASH_KEY",
+        "AD_OPS_TELEGRAM_WEBHOOK_HMAC_KEY",
+        "AD_OPS_INVENTORY_HOLD_TTL_SECONDS",
+        "AD_OPS_INBOUND_QUIET_WINDOW_SECONDS",
+        "AD_OPS_INBOUND_MAX_AGGREGATION_SECONDS",
+        "AD_OPS_RESPONSE_MAX_ATTEMPTS",
+        "AD_OPS_RESPONSE_RETRY_BASE_SECONDS",
+        "AD_OPS_RESPONSE_RETRY_CAP_SECONDS",
+        "AD_OPS_RESPONSE_SENDING_TIMEOUT_SECONDS",
+        "AD_OPS_RECEIPT_MAX_BYTES",
+        "AD_OPS_RECEIPT_ACCESS_TTL_SECONDS",
+        "AD_OPS_PRODUCTION_PUBLISHING_ENABLED",
+        "AD_OPS_PUBLICATION_MAX_ATTEMPTS",
+        "AD_OPS_PUBLICATION_RETRY_BASE_SECONDS",
+        "AD_OPS_PUBLICATION_RETRY_CAP_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings.model_validate(
+        {
+            "environment": "test",
+            "service_name": "test",
+            "log_level": "CRITICAL",
+            "database_url": "postgresql+psycopg://user:password@postgres/test",
+            "rabbitmq_url": "amqp://user:password@rabbitmq:5672//",
+            "redis_url": "redis://redis:6379/0",
+            "s3_endpoint_url": "http://minio:9000",
+            "s3_region": "us-east-1",
+            "s3_bucket": "test-private",
+            "s3_access_key": "test-access-key",
+            "s3_secret_key": "test-secret-key-long",
+            "session_hmac_key": "test-session-hmac-key-at-least-32-bytes",
+            "audit_hash_key": "test-audit-hash-key-at-least-32-bytes",
+            "telegram_webhook_hmac_key": "test-telegram-webhook-key-at-least-32-bytes",
+            "session_cookie_secure": False,
+        }
+    )

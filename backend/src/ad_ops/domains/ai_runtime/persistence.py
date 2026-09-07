@@ -1,0 +1,809 @@
+"""PostgreSQL adapters for immutable prompts and safe decision traces."""
+
+# mypy: disable-error-code="no-untyped-def,no-untyped-call,assignment"
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    desc,
+    exists,
+    select,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from ad_ops.domains.ai_runtime.autonomy import (
+    AutonomyCandidate,
+    AutonomyDecision,
+    AutonomyDisposition,
+    AutonomyReviewContext,
+)
+from ad_ops.domains.ai_runtime.drafting import DecisionTrace
+from ad_ops.domains.ai_runtime.prompts import PromptVersion
+from ad_ops.domains.ai_runtime.tools import ToolExecutionContext
+from ad_ops.domains.ai_runtime.workflow import (
+    ResumeClaim,
+    ResumeClaimStatus,
+    WorkflowRecord,
+    WorkflowResume,
+    WorkflowStage,
+    WorkflowStatus,
+)
+from ad_ops.domains.audit.persistence import AuditEventRecord
+from ad_ops.domains.catalog.persistence import MessagingAccountRecord
+from ad_ops.domains.conversations.entities import ConversationMode
+from ad_ops.domains.conversations.persistence import (
+    ConversationRecord,
+    CustomerRecord,
+    PendingAiResponseRecord,
+)
+from ad_ops.domains.identity.entities import Principal
+from ad_ops.domains.identity.permissions import Permission
+from ad_ops.domains.identity.persistence import (
+    PermissionRecord,
+    RoleAssignmentRecord,
+    RolePermissionRecord,
+    UserRecord,
+)
+from ad_ops.domains.organizations.persistence import OrganizationRecord
+from ad_ops.infrastructure.database import Base, SessionFactory
+from ad_ops.shared.errors import ApplicationError, permission_denied
+
+
+class PromptVersionRecord(Base):
+    __tablename__ = "ai_prompt_versions"
+    __table_args__ = (
+        UniqueConstraint("id", "organization_id"),
+        UniqueConstraint("organization_id", "prompt_key", "version"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False
+    )
+    prompt_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    instructions: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class PromptActivationRecord(Base):
+    __tablename__ = "ai_prompt_activations"
+    __table_args__ = (
+        UniqueConstraint("id", "organization_id"),
+        ForeignKeyConstraint(
+            ["prompt_version_id", "organization_id"],
+            ["ai_prompt_versions.id", "ai_prompt_versions.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["supersedes_activation_id", "organization_id"],
+            ["ai_prompt_activations.id", "ai_prompt_activations.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["rollback_of_activation_id", "organization_id"],
+            ["ai_prompt_activations.id", "ai_prompt_activations.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "ix_ai_prompt_activation_lookup",
+            "organization_id",
+            "activated_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    prompt_version_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    activated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    supersedes_activation_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    rollback_of_activation_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    rollback_reason: Mapped[str | None] = mapped_column(String(500))
+
+
+class DecisionTraceRecord(Base):
+    __tablename__ = "ai_decision_runs"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["conversation_id", "organization_id"],
+            ["messaging_conversations.id", "messaging_conversations.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["prompt_version_id", "organization_id"],
+            ["ai_prompt_versions.id", "ai_prompt_versions.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "ix_ai_decision_runs_conversation", "organization_id", "conversation_id", "created_at"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    conversation_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    prompt_version_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    provider: Mapped[str] = mapped_column(String(80), nullable=False)
+    model: Mapped[str] = mapped_column(String(160), nullable=False)
+    config_version: Mapped[str] = mapped_column(String(80), nullable=False)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    requested_tool: Mapped[str | None] = mapped_column(String(80))
+    next_action: Mapped[str | None] = mapped_column(String(80))
+    outcome: Mapped[str] = mapped_column(String(40), nullable=False)
+    context_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    decision_json: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
+    safe_error_code: Mapped[str | None] = mapped_column(String(80))
+    safe_error_type: Mapped[str | None] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AutonomyCustomerAllowlistRecord(Base):
+    __tablename__ = "ai_autonomy_customer_allowlist"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "account_id", "customer_id"),
+        ForeignKeyConstraint(
+            ["customer_id", "account_id", "organization_id"],
+            ["customers.id", "customers.account_id", "customers.organization_id"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    customer_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AutonomyDecisionRecord(Base):
+    __tablename__ = "ai_autonomy_decisions"
+    __table_args__ = (
+        UniqueConstraint("response_id"),
+        CheckConstraint(
+            "disposition IN ('auto_send', 'draft_only', 'human_review')",
+            name="ck_ai_autonomy_disposition",
+        ),
+        ForeignKeyConstraint(
+            ["response_id", "organization_id"],
+            ["pending_ai_responses.id", "pending_ai_responses.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["account_id", "organization_id"],
+            ["messaging_accounts.id", "messaging_accounts.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["conversation_id", "organization_id"],
+            ["messaging_conversations.id", "messaging_conversations.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["customer_id", "account_id", "organization_id"],
+            ["customers.id", "customers.account_id", "customers.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        Index("ix_ai_autonomy_decisions_org_time", "organization_id", "decided_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    customer_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    response_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    decision_run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("ai_decision_runs.id", ondelete="RESTRICT"), nullable=False
+    )
+    policy_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    intent: Mapped[str] = mapped_column(String(48), nullable=False)
+    risk_level: Mapped[str] = mapped_column(String(16), nullable=False)
+    confidence_millionths: Mapped[int] = mapped_column(Integer, nullable=False)
+    disposition: Mapped[str] = mapped_column(String(24), nullable=False)
+    reason_codes: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    evidence_references: Mapped[list[dict[str, str]]] = mapped_column(JSONB, nullable=False)
+    rollout_bucket: Mapped[int] = mapped_column(Integer, nullable=False)
+    model_latency_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    model_cost_minor_units: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ConversationWorkflowRecord(Base):
+    __tablename__ = "ai_conversation_workflows"
+    __table_args__ = (
+        UniqueConstraint("id", "organization_id"),
+        UniqueConstraint("thread_id"),
+        CheckConstraint("workflow_version > 0", name="ck_ai_workflow_version"),
+        CheckConstraint("conversation_version > 0", name="ck_ai_workflow_conversation_version"),
+        CheckConstraint(
+            "status IN ('ACTIVE', 'PAUSED', 'COMPLETED', 'ESCALATED', 'CANCELLED')",
+            name="ck_ai_workflow_status",
+        ),
+        ForeignKeyConstraint(
+            ["conversation_id", "organization_id"],
+            ["messaging_conversations.id", "messaging_conversations.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        Index("ix_ai_workflows_conversation", "organization_id", "conversation_id", "updated_at"),
+        Index(
+            "uq_ai_workflow_active_conversation",
+            "organization_id",
+            "conversation_id",
+            unique=True,
+            postgresql_where=text("status IN ('ACTIVE', 'PAUSED')"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    conversation_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    workflow_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(80), nullable=False)
+    stage: Mapped[str] = mapped_column(String(40), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    checkpoint_id: Mapped[str | None] = mapped_column(Text)
+    last_error_code: Mapped[str | None] = mapped_column(String(80))
+    created_by_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class WorkflowResumeEventRecord(Base):
+    __tablename__ = "ai_workflow_resume_events"
+    __table_args__ = (
+        UniqueConstraint("id", "organization_id"),
+        ForeignKeyConstraint(
+            ["workflow_id", "organization_id"],
+            ["ai_conversation_workflows.id", "ai_conversation_workflows.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("state IN ('CLAIMED', 'APPLIED')", name="ck_ai_resume_event_state"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    workflow_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SqlAlchemyPromptRegistry:
+    def __init__(self, session_factory: SessionFactory) -> None:
+        self._sessions = session_factory
+
+    async def active(self, organization_id: uuid.UUID, prompt_key: str) -> PromptVersion:
+        async with self._sessions() as session:
+            statement = (
+                select(PromptVersionRecord)
+                .join(
+                    PromptActivationRecord,
+                    PromptActivationRecord.prompt_version_id == PromptVersionRecord.id,
+                )
+                .where(
+                    PromptVersionRecord.organization_id == organization_id,
+                    PromptVersionRecord.prompt_key == prompt_key,
+                    PromptActivationRecord.organization_id == organization_id,
+                )
+                .order_by(
+                    desc(PromptActivationRecord.activated_at), desc(PromptActivationRecord.id)
+                )
+                .limit(1)
+            )
+            record = (await session.execute(statement)).scalar_one_or_none()
+        if record is None:
+            raise LookupError("active prompt version not found")
+        return PromptVersion(
+            id=record.id,
+            organization_id=record.organization_id,
+            prompt_key=record.prompt_key,
+            version=record.version,
+            instructions=record.instructions,
+            created_at=record.created_at,
+        )
+
+
+class SqlAlchemyDecisionTraceStore:
+    def __init__(self, session_factory: SessionFactory) -> None:
+        self._sessions = session_factory
+
+    async def record(self, trace: DecisionTrace) -> None:
+        async with self._sessions() as session, session.begin():
+            session.add(
+                DecisionTraceRecord(
+                    id=trace.id,
+                    organization_id=trace.organization_id,
+                    conversation_id=trace.conversation_id,
+                    conversation_version=trace.conversation_version,
+                    prompt_version_id=trace.prompt_version_id,
+                    provider=trace.provider,
+                    model=trace.model,
+                    config_version=trace.config_version,
+                    latency_ms=trace.latency_ms,
+                    input_tokens=trace.input_tokens,
+                    output_tokens=trace.output_tokens,
+                    requested_tool=trace.requested_tool,
+                    next_action=trace.next_action,
+                    outcome=trace.outcome.value,
+                    context_sha256=trace.context_sha256,
+                    decision_json=trace.decision.model_dump(mode="json"),
+                    safe_error_code=trace.safe_error_code,
+                    safe_error_type=trace.safe_error_type,
+                    created_at=trace.created_at,
+                )
+            )
+
+
+class SqlAlchemyAutonomyUnitOfWork:
+    """Locks authoritative scope and persists the gate result with the pending draft."""
+
+    def __init__(self, session_factory: SessionFactory) -> None:
+        self._sessions = session_factory
+        self._session = None
+        self._context: AutonomyReviewContext | None = None
+
+    async def __aenter__(self):
+        self._session = self._sessions()
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        if self._session is not None:
+            if self._session.in_transaction():
+                await self._session.rollback()
+            await self._session.close()
+            self._session = None
+
+    @property
+    def session(self):
+        if self._session is None:
+            raise RuntimeError("Unit of work has not been entered")
+        return self._session
+
+    async def commit(self) -> None:
+        await self.session.commit()
+
+    async def load_review_context(
+        self, organization_id: uuid.UUID, response_id: uuid.UUID
+    ) -> AutonomyReviewContext:
+        row = await self.session.execute(
+            select(
+                PendingAiResponseRecord,
+                ConversationRecord,
+                CustomerRecord,
+                MessagingAccountRecord,
+                OrganizationRecord,
+            )
+            .join(
+                ConversationRecord,
+                ConversationRecord.id == PendingAiResponseRecord.conversation_id,
+            )
+            .join(CustomerRecord, CustomerRecord.id == ConversationRecord.customer_id)
+            .join(
+                MessagingAccountRecord,
+                MessagingAccountRecord.id == ConversationRecord.account_id,
+            )
+            .join(OrganizationRecord, OrganizationRecord.id == ConversationRecord.organization_id)
+            .where(
+                PendingAiResponseRecord.id == response_id,
+                PendingAiResponseRecord.organization_id == organization_id,
+            )
+            .with_for_update()
+        )
+        joined = row.one_or_none()
+        if joined is None:
+            raise ApplicationError("AUTONOMY_SCOPE_NOT_FOUND", "Autonomy scope was not found.", 404)
+        response, conversation, customer, account, organization = joined
+        if response.state != "AWAITING_POLICY":
+            raise ApplicationError(
+                "AUTONOMY_RESPONSE_ALREADY_REVIEWED",
+                "The response is not awaiting an autonomy decision.",
+                409,
+            )
+        allowlisted = bool(
+            await self.session.scalar(
+                select(
+                    exists().where(
+                        AutonomyCustomerAllowlistRecord.organization_id == organization_id,
+                        AutonomyCustomerAllowlistRecord.account_id == account.id,
+                        AutonomyCustomerAllowlistRecord.customer_id == customer.id,
+                    )
+                )
+            )
+        )
+        self._context = AutonomyReviewContext(
+            organization_id=organization.id,
+            account_id=account.id,
+            conversation_id=conversation.id,
+            customer_id=customer.id,
+            conversation_version=conversation.version,
+            conversation_mode=ConversationMode(conversation.mode),
+            organization_enabled=organization.autonomous_messaging_enabled,
+            account_enabled=account.autonomous_messaging_enabled,
+            rollout_percentage=account.autonomous_rollout_percentage,
+            customer_allowlisted=allowlisted,
+        )
+        return self._context
+
+    async def apply_autonomy_decision(
+        self, candidate: AutonomyCandidate, result: AutonomyDecision
+    ) -> None:
+        if self._context is None:
+            raise RuntimeError("Review context must be loaded first")
+        response = await self.session.scalar(
+            select(PendingAiResponseRecord)
+            .where(
+                PendingAiResponseRecord.id == candidate.response_id,
+                PendingAiResponseRecord.organization_id == candidate.organization_id,
+            )
+            .with_for_update()
+        )
+        if response is None or response.state != "AWAITING_POLICY":
+            raise ApplicationError(
+                "AUTONOMY_RESPONSE_ALREADY_REVIEWED", "The response was already reviewed.", 409
+            )
+        record = AutonomyDecisionRecord(
+            id=result.id,
+            organization_id=self._context.organization_id,
+            account_id=self._context.account_id,
+            conversation_id=self._context.conversation_id,
+            customer_id=self._context.customer_id,
+            response_id=response.id,
+            decision_run_id=candidate.decision_run_id,
+            policy_version=result.policy_version,
+            intent=candidate.decision.intent.value,
+            risk_level=candidate.decision.risk_level.value,
+            confidence_millionths=round(candidate.decision.confidence * 1_000_000),
+            disposition=result.disposition.value,
+            reason_codes=[reason.value for reason in result.reason_codes],
+            evidence_references=[
+                {
+                    "kind": evidence.kind.value,
+                    "source_tool": evidence.source_tool,
+                    "source_version": evidence.source_version,
+                }
+                for evidence in candidate.evidence
+            ],
+            rollout_bucket=result.rollout_bucket,
+            model_latency_ms=candidate.model_latency_ms,
+            model_cost_minor_units=candidate.model_cost_minor_units,
+            decided_at=result.decided_at,
+        )
+        self.session.add(record)
+        response.text = candidate.decision.customer_message
+        response.autonomy_decision_id = result.id
+        response.state = {
+            AutonomyDisposition.AUTO_SEND: "PENDING",
+            AutonomyDisposition.DRAFT_ONLY: "DRAFT_ONLY",
+            AutonomyDisposition.HUMAN_REVIEW: "HUMAN_REVIEW",
+        }[result.disposition]
+        self.session.add(
+            AuditEventRecord(
+                organization_id=self._context.organization_id,
+                actor_user_id=None,
+                event_type=(
+                    "AI_AUTONOMOUS_SEND_AUTHORIZED"
+                    if result.allowed
+                    else "AI_AUTONOMOUS_SEND_BLOCKED"
+                ),
+                outcome="SUCCESS" if result.allowed else "DENIED",
+                target_type="pending_ai_response",
+                target_id=response.id,
+                details={
+                    "policy_version": result.policy_version,
+                    "disposition": result.disposition.value,
+                    "reason_codes": [reason.value for reason in result.reason_codes],
+                    "intent": candidate.decision.intent.value,
+                    "rollout_bucket": result.rollout_bucket,
+                    "evidence": record.evidence_references,
+                },
+                occurred_at=result.decided_at,
+            )
+        )
+
+
+class SqlAlchemyWorkflowRepository:
+    def __init__(self, session_factory: SessionFactory) -> None:
+        self._sessions = session_factory
+
+    async def create(
+        self,
+        principal: Principal,
+        workflow_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        conversation_version: int,
+    ) -> WorkflowRecord:
+        self._authenticate(principal, principal.organization_id)
+        async with self._sessions() as session, session.begin():
+            await self._require_permission(session, principal, Permission.CONVERSATION_MANAGE)
+            conversation = await session.scalar(
+                select(ConversationRecord)
+                .where(
+                    ConversationRecord.id == conversation_id,
+                    ConversationRecord.organization_id == principal.organization_id,
+                )
+                .with_for_update()
+            )
+            self._require_draft_conversation(conversation, conversation_version)
+            active = await session.scalar(
+                select(ConversationWorkflowRecord.id).where(
+                    ConversationWorkflowRecord.organization_id == principal.organization_id,
+                    ConversationWorkflowRecord.conversation_id == conversation_id,
+                    ConversationWorkflowRecord.status.in_(("ACTIVE", "PAUSED")),
+                )
+            )
+            if active is not None:
+                raise ApplicationError(
+                    "AI_WORKFLOW_ALREADY_ACTIVE",
+                    "An active workflow already exists for this conversation.",
+                    409,
+                )
+            now = datetime.now(UTC)
+            row = ConversationWorkflowRecord(
+                id=workflow_id,
+                organization_id=principal.organization_id,
+                conversation_id=conversation_id,
+                conversation_version=conversation_version,
+                workflow_version=1,
+                thread_id=str(workflow_id),
+                stage=WorkflowStage.READY.value,
+                status=WorkflowStatus.ACTIVE.value,
+                created_by_user_id=principal.user_id,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+        return self._workflow(row)
+
+    async def claim_resume(
+        self, principal: Principal, request: WorkflowResume, payload_sha256: str
+    ) -> ResumeClaim:
+        self._authenticate(principal, principal.organization_id)
+        if await self._cancel_for_human_takeover(principal, request.workflow_id):
+            raise ApplicationError(
+                "AI_WORKFLOW_HUMAN_CONTROLLED",
+                "The conversation is not controlled by the draft workflow.",
+                409,
+            )
+        async with self._sessions() as session, session.begin():
+            await self._require_permission(session, principal, Permission.CONVERSATION_MANAGE)
+            workflow = await session.scalar(
+                select(ConversationWorkflowRecord)
+                .where(
+                    ConversationWorkflowRecord.id == request.workflow_id,
+                    ConversationWorkflowRecord.organization_id == principal.organization_id,
+                )
+                .with_for_update()
+            )
+            if workflow is None:
+                raise ApplicationError("AI_WORKFLOW_NOT_FOUND", "The workflow was not found.", 404)
+            event = await session.scalar(
+                select(WorkflowResumeEventRecord).where(
+                    WorkflowResumeEventRecord.id == request.resume_event_id,
+                    WorkflowResumeEventRecord.workflow_id == request.workflow_id,
+                    WorkflowResumeEventRecord.organization_id == principal.organization_id,
+                )
+            )
+            if event is not None:
+                if event.payload_sha256 != payload_sha256:
+                    raise ApplicationError(
+                        "IDEMPOTENCY_KEY_REUSED",
+                        "The resume event was reused with another payload.",
+                        409,
+                    )
+                status = (
+                    ResumeClaimStatus.DUPLICATE
+                    if event.state == "APPLIED"
+                    else ResumeClaimStatus.CLAIMED
+                )
+                return ResumeClaim(status, self._workflow(workflow))
+            if workflow.workflow_version != request.expected_workflow_version:
+                raise ApplicationError(
+                    "AI_WORKFLOW_STALE", "The workflow checkpoint is stale.", 409
+                )
+            conversation = await session.scalar(
+                select(ConversationRecord)
+                .where(
+                    ConversationRecord.id == workflow.conversation_id,
+                    ConversationRecord.organization_id == workflow.organization_id,
+                )
+                .with_for_update()
+            )
+            self._require_draft_conversation(conversation, request.conversation_version)
+            if workflow.status not in {WorkflowStatus.ACTIVE.value, WorkflowStatus.PAUSED.value}:
+                raise ApplicationError(
+                    "AI_WORKFLOW_NOT_RESUMABLE", "The workflow cannot resume.", 409
+                )
+            workflow.workflow_version += 1
+            workflow.conversation_version = request.conversation_version
+            workflow.updated_at = datetime.now(UTC)
+            session.add(
+                WorkflowResumeEventRecord(
+                    id=request.resume_event_id,
+                    organization_id=principal.organization_id,
+                    workflow_id=workflow.id,
+                    payload_sha256=payload_sha256,
+                    state="CLAIMED",
+                    claimed_at=workflow.updated_at,
+                )
+            )
+        return ResumeClaim(ResumeClaimStatus.CLAIMED, self._workflow(workflow))
+
+    async def _cancel_for_human_takeover(
+        self, principal: Principal, workflow_id: uuid.UUID
+    ) -> bool:
+        cancelled = False
+        async with self._sessions() as session, session.begin():
+            await self._require_permission(session, principal, Permission.CONVERSATION_MANAGE)
+            row = await session.scalar(
+                select(ConversationWorkflowRecord)
+                .where(
+                    ConversationWorkflowRecord.id == workflow_id,
+                    ConversationWorkflowRecord.organization_id == principal.organization_id,
+                )
+                .with_for_update()
+            )
+            if row is None:
+                return False
+            mode = await session.scalar(
+                select(ConversationRecord.mode).where(
+                    ConversationRecord.id == row.conversation_id,
+                    ConversationRecord.organization_id == row.organization_id,
+                )
+            )
+            if mode != ConversationMode.AI_DRAFT_ONLY.value:
+                row.status = WorkflowStatus.CANCELLED.value
+                row.stage = WorkflowStage.ESCALATED.value
+                row.last_error_code = "AI_WORKFLOW_HUMAN_CONTROLLED"
+                row.updated_at = datetime.now(UTC)
+                cancelled = True
+        return cancelled
+
+    async def mark_resume_applied(self, workflow_id: uuid.UUID, resume_event_id: uuid.UUID) -> None:
+        async with self._sessions() as session, session.begin():
+            event = await session.scalar(
+                select(WorkflowResumeEventRecord)
+                .where(
+                    WorkflowResumeEventRecord.id == resume_event_id,
+                    WorkflowResumeEventRecord.workflow_id == workflow_id,
+                )
+                .with_for_update()
+            )
+            if event is None:
+                raise ApplicationError(
+                    "AI_RESUME_EVENT_NOT_FOUND", "The resume event was not found.", 404
+                )
+            if event.state != "APPLIED":
+                event.state = "APPLIED"
+                event.applied_at = datetime.now(UTC)
+
+    async def sync_state(
+        self,
+        workflow_id: uuid.UUID,
+        workflow_version: int,
+        stage: WorkflowStage,
+        status: WorkflowStatus,
+        checkpoint_id: str | None,
+        last_error_code: str | None,
+    ) -> None:
+        async with self._sessions() as session, session.begin():
+            row = await session.scalar(
+                select(ConversationWorkflowRecord)
+                .where(ConversationWorkflowRecord.id == workflow_id)
+                .with_for_update()
+            )
+            if row is None:
+                raise ApplicationError("AI_WORKFLOW_NOT_FOUND", "The workflow was not found.", 404)
+            if row.workflow_version != workflow_version:
+                raise ApplicationError(
+                    "AI_WORKFLOW_STALE", "The workflow checkpoint is stale.", 409
+                )
+            row.stage = stage.value
+            row.status = status.value
+            row.checkpoint_id = checkpoint_id
+            row.last_error_code = last_error_code
+            row.updated_at = datetime.now(UTC)
+
+    async def authorize_tool(self, context: ToolExecutionContext) -> None:
+        self._authenticate(context.principal, context.organization_id)
+        async with self._sessions() as session:
+            await self._require_permission(
+                session, context.principal, Permission.CONVERSATION_MANAGE
+            )
+            workflow = await session.scalar(
+                select(ConversationWorkflowRecord).where(
+                    ConversationWorkflowRecord.id == context.workflow_id,
+                    ConversationWorkflowRecord.organization_id == context.organization_id,
+                    ConversationWorkflowRecord.conversation_id == context.conversation_id,
+                    ConversationWorkflowRecord.workflow_version == context.workflow_version,
+                    ConversationWorkflowRecord.conversation_version == context.conversation_version,
+                    ConversationWorkflowRecord.status.in_(("ACTIVE", "PAUSED")),
+                )
+            )
+            conversation = await session.scalar(
+                select(ConversationRecord).where(
+                    ConversationRecord.id == context.conversation_id,
+                    ConversationRecord.organization_id == context.organization_id,
+                    ConversationRecord.version == context.conversation_version,
+                    ConversationRecord.mode == ConversationMode.AI_DRAFT_ONLY.value,
+                )
+            )
+            if workflow is None or conversation is None:
+                raise ApplicationError("AI_TOOL_SCOPE_STALE", "The AI tool scope is stale.", 409)
+
+    async def _require_permission(
+        self, session, principal: Principal, permission: Permission
+    ) -> None:
+        allowed = await session.scalar(
+            select(
+                exists()
+                .select_from(RoleAssignmentRecord)
+                .join(
+                    RolePermissionRecord,
+                    RolePermissionRecord.role_id == RoleAssignmentRecord.role_id,
+                )
+                .join(PermissionRecord, PermissionRecord.id == RolePermissionRecord.permission_id)
+                .join(UserRecord, UserRecord.id == RoleAssignmentRecord.user_id)
+                .where(
+                    RoleAssignmentRecord.organization_id == principal.organization_id,
+                    RoleAssignmentRecord.user_id == principal.user_id,
+                    RoleAssignmentRecord.revoked_at.is_(None),
+                    UserRecord.disabled_at.is_(None),
+                    PermissionRecord.code == permission.value,
+                )
+            )
+        )
+        if not allowed:
+            raise permission_denied()
+
+    def _authenticate(self, principal: Principal, organization_id: uuid.UUID) -> None:
+        if principal.organization_id != organization_id or principal.expires_at <= datetime.now(
+            UTC
+        ):
+            raise ApplicationError(
+                "AI_WORKFLOW_UNAUTHORIZED", "The workflow request is unauthorized.", 401
+            )
+
+    def _require_draft_conversation(
+        self, conversation: ConversationRecord | None, expected_version: int
+    ) -> None:
+        if conversation is None:
+            raise ApplicationError("CONVERSATION_NOT_FOUND", "The conversation was not found.", 404)
+        if conversation.mode != ConversationMode.AI_DRAFT_ONLY.value:
+            raise ApplicationError(
+                "AI_WORKFLOW_HUMAN_CONTROLLED",
+                "The conversation is not controlled by the draft workflow.",
+                409,
+            )
+        if conversation.version != expected_version:
+            raise ApplicationError("AI_WORKFLOW_STALE", "The workflow checkpoint is stale.", 409)
+
+    def _workflow(self, row: ConversationWorkflowRecord) -> WorkflowRecord:
+        return WorkflowRecord(
+            id=row.id,
+            organization_id=row.organization_id,
+            conversation_id=row.conversation_id,
+            conversation_version=row.conversation_version,
+            workflow_version=row.workflow_version,
+            thread_id=row.thread_id,
+            stage=WorkflowStage(row.stage),
+            status=WorkflowStatus(row.status),
+        )
