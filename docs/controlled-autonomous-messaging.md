@@ -1,6 +1,6 @@
 # Controlled autonomous messaging
 
-Autonomous delivery is opt-in and limited to six low-risk intents. New and migrated organizations
+Autonomous delivery is opt-in and limited to seven low-risk intents. New and migrated organizations
 and accounts have automation disabled, account rollout is zero percent, and conversations still
 default to `AI_DRAFT_ONLY`.
 
@@ -24,9 +24,10 @@ default to `AI_DRAFT_ONLY`.
    persisted `auto_send` decision. A failed check makes the response stale and records a safe audit
    reason.
 
-The only autonomous intents in policy version `autonomy-v1` are:
+The only autonomous intents in policy version `autonomy-v2` are:
 
 - greeting;
+- clarification using application-approved conversational replies (including invitations to ask);
 - an approved FAQ answer;
 - collection of missing campaign requirements;
 - explanation of plans returned by the eligible-plans service;
@@ -38,6 +39,19 @@ corresponding application service. This prevents the model from adding an unsupp
 availability, payment, or approval claim. Slot availability itself is not allowlisted. Discounts,
 payment decisions/disputes, approvals, custom pricing, holds, publication, and all unknown intents
 remain draft-only or human-reviewed.
+
+Conversational turns such as «یه سوال دارم» use `intent=clarification`, `next_action=answer`
+and no tool. This intent accepts only the application-owned texts in `CONVERSATIONAL_REPLIES`;
+it cannot be used to bypass evidence checks for factual answers. Runtime instructions include
+this contract for existing prompt versions too.
+
+For a low-risk informational question blocked only by missing/mismatched evidence or an invalid
+action/claim, the service substitutes an approved clarification or an honest information-unavailable
+reply. It re-evaluates the replacement under the same database lock. The original model decision
+remains in its trace; authorization records include `SAFE_CLARIFICATION_SUBSTITUTED` and the
+original block reasons. The unsupported answer is never sent and no requested tool is executed.
+Kill switches, rollout, tenant scope, conversation mode/version, confidence, and human-review gates
+cannot be bypassed by substitution. Older reviewed drafts are not automatically replayed.
 
 ## Rollout controls
 

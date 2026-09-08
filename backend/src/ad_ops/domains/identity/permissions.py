@@ -11,6 +11,8 @@ class Permission(StrEnum):
     ACCOUNT_MANAGE = "account.manage"
     CHANNEL_READ = "channel.read"
     CHANNEL_MANAGE = "channel.manage"
+    KNOWLEDGE_READ = "knowledge.read"
+    KNOWLEDGE_MANAGE = "knowledge.manage"
     CATALOG_READ = "catalog.read"
     CATALOG_MANAGE = "catalog.manage"
     INVENTORY_READ = "inventory.read"

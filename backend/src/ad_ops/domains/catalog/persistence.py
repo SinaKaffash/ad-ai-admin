@@ -25,6 +25,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from ad_ops.domains.audit.entities import AuditEvent
 from ad_ops.domains.audit.persistence import AuditEventRecord
+from ad_ops.domains.catalog.content_persistence import PlanSupersessionRecord
 from ad_ops.domains.catalog.entities import (
     AccountView,
     ChannelView,
@@ -461,6 +462,10 @@ class SqlAlchemyCatalogUnitOfWork:
                 exists().where(
                     PlanVersionRecord.plan_id == plan.id,
                     PlanVersionRecord.state == "PUBLISHED",
+                    ~exists().where(
+                        PlanSupersessionRecord.version_id == PlanVersionRecord.id,
+                        PlanSupersessionRecord.effective_at <= version.valid_from,
+                    ),
                     PlanVersionRecord.valid_from
                     < (
                         version.valid_to
@@ -508,6 +513,10 @@ class SqlAlchemyCatalogUnitOfWork:
                     AdvertisingPlanRecord.organization_id == organization_id,
                     AdvertisingPlanRecord.channel_id == channel_id,
                     PlanVersionRecord.state == "PUBLISHED",
+                    ~exists().where(
+                        PlanSupersessionRecord.version_id == PlanVersionRecord.id,
+                        PlanSupersessionRecord.effective_at <= at,
+                    ),
                     PlanVersionRecord.valid_from <= at,
                     or_(PlanVersionRecord.valid_to.is_(None), PlanVersionRecord.valid_to > at),
                     or_(

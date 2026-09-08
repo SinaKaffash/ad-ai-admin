@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 from ad_ops.domains.catalog.persistence import SqlAlchemyCatalogUnitOfWorkFactory
 from ad_ops.domains.catalog.service import CatalogService
+from ad_ops.domains.catalog.workspace import WorkspaceService
 from ad_ops.domains.conversations.persistence import SqlAlchemyConversationUnitOfWorkFactory
 from ad_ops.domains.conversations.service import InboxService, ReplyService
 from ad_ops.domains.identity.persistence import SqlAlchemyUnitOfWorkFactory
@@ -20,12 +21,13 @@ from ad_ops.domains.identity.service import (
 from ad_ops.domains.inventory.persistence import SqlAlchemyInventoryUnitOfWorkFactory
 from ad_ops.domains.inventory.service import InventoryService
 from ad_ops.domains.orders.persistence import SqlAlchemyCommercialUnitOfWorkFactory
+from ad_ops.domains.orders.ports import ReceiptStorage
 from ad_ops.domains.orders.service import CommercialService
 from ad_ops.domains.publishing.persistence import SqlAlchemyPublishingUnitOfWorkFactory
 from ad_ops.domains.publishing.service import PublishingService
 from ad_ops.infrastructure.config import Settings
 from ad_ops.infrastructure.readiness import DependencyResources
-from ad_ops.infrastructure.receipt_storage import S3ReceiptStorage
+from ad_ops.infrastructure.receipt_storage import LocalReceiptStorage, S3ReceiptStorage
 from ad_ops.infrastructure.secrets import EnvironmentSecretResolver
 from ad_ops.infrastructure.telegram import TelegramBusinessAdapter
 
@@ -42,6 +44,8 @@ class ApiServices:
     inbox: InboxService
     commercial: CommercialService
     publishing: PublishingService
+    workspace: WorkspaceService | None = None
+    local_receipts: LocalReceiptStorage | None = None
 
 
 def build_api_services(settings: Settings, resources: DependencyResources) -> ApiServices:
@@ -49,6 +53,24 @@ def build_api_services(settings: Settings, resources: DependencyResources) -> Ap
     passwords = Argon2idPasswordVerifier()
     session_tokens = HmacTokenProtector(settings.session_hmac_key.get_secret_value())
     audit_hasher = AuditIdentifierHasher(settings.audit_hash_key.get_secret_value())
+    local_receipts: LocalReceiptStorage | None = None
+    receipt_storage: ReceiptStorage
+    if settings.object_storage_backend == "local":
+        receipt_storage = local_receipts = LocalReceiptStorage(
+            settings.local_storage_path,
+            settings.session_hmac_key.get_secret_value(),
+            settings.public_api_base_url,
+            max_bytes=settings.receipt_max_bytes,
+            access_ttl_seconds=settings.receipt_access_ttl_seconds,
+        )
+    else:
+        assert resources.s3 is not None
+        receipt_storage = S3ReceiptStorage(
+            resources.s3,
+            settings.s3_bucket,
+            max_bytes=settings.receipt_max_bytes,
+            access_ttl_seconds=settings.receipt_access_ttl_seconds,
+        )
     return ApiServices(
         authentication=AuthenticationService(
             uow_factory,
@@ -77,16 +99,13 @@ def build_api_services(settings: Settings, resources: DependencyResources) -> Ap
         inbox=InboxService(SqlAlchemyConversationUnitOfWorkFactory(resources.session_factory)),
         commercial=CommercialService(
             SqlAlchemyCommercialUnitOfWorkFactory(resources.session_factory),
-            S3ReceiptStorage(
-                resources.s3,
-                settings.s3_bucket,
-                max_bytes=settings.receipt_max_bytes,
-                access_ttl_seconds=settings.receipt_access_ttl_seconds,
-            ),
+            receipt_storage,
         ),
         publishing=PublishingService(
             SqlAlchemyPublishingUnitOfWorkFactory(resources.session_factory),
             production_enabled=settings.production_publishing_enabled,
             max_attempts=settings.publication_max_attempts,
         ),
+        workspace=WorkspaceService(resources.session_factory),
+        local_receipts=local_receipts,
     )

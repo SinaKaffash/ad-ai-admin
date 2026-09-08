@@ -157,6 +157,14 @@ class ConversationRecord(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+def _initial_conversation_mode(account: MessagingAccountRecord) -> str:
+    """Use autonomous mode only after the account owner has explicitly enabled a rollout."""
+
+    if account.autonomous_messaging_enabled and account.autonomous_rollout_percentage > 0:
+        return ConversationMode.AI_ACTIVE.value
+    return ConversationMode.AI_DRAFT_ONLY.value
+
+
 class ConversationAssignmentRecord(Base):
     __tablename__ = "conversation_assignments"
     __table_args__ = (
@@ -705,7 +713,7 @@ class SqlAlchemyConversationUnitOfWork:
                 external_chat_id=chat_id,
                 chat_type=chat_type,
                 state="ACTIVE",
-                mode="AI_DRAFT_ONLY",
+                mode=_initial_conversation_mode(account),
                 version=1,
                 updated_at=now,
             )
@@ -1530,7 +1538,10 @@ class SqlAlchemyConversationUnitOfWork:
             batch.completed_at = now
             return None
         message, revision = item
-        if conversation.mode != ConversationMode.AI_ACTIVE.value:
+        if conversation.mode not in {
+            ConversationMode.AI_ACTIVE.value,
+            ConversationMode.AI_DRAFT_ONLY.value,
+        }:
             batch.state = "CANCELLED"
             batch.completed_at = now
             return None
@@ -1591,7 +1602,13 @@ class SqlAlchemyConversationUnitOfWork:
                 OrganizationRecord,
                 AutonomyDecisionRecord,
             )
-            .join(MessageRecord, MessageRecord.id == response.source_message_id)
+            .select_from(ConversationRecord)
+            .join(
+                MessageRecord,
+                (MessageRecord.id == response.source_message_id)
+                & (MessageRecord.conversation_id == ConversationRecord.id)
+                & (MessageRecord.organization_id == response.organization_id),
+            )
             .join(
                 BusinessConnectionRecord,
                 BusinessConnectionRecord.id == ConversationRecord.connection_id,
@@ -1602,9 +1619,14 @@ class SqlAlchemyConversationUnitOfWork:
             .join(OrganizationRecord, OrganizationRecord.id == ConversationRecord.organization_id)
             .join(
                 AutonomyDecisionRecord,
-                AutonomyDecisionRecord.id == response.autonomy_decision_id,
+                (AutonomyDecisionRecord.id == response.autonomy_decision_id)
+                & (AutonomyDecisionRecord.response_id == response.id)
+                & (AutonomyDecisionRecord.organization_id == response.organization_id),
             )
-            .where(ConversationRecord.id == response.conversation_id)
+            .where(
+                ConversationRecord.id == response.conversation_id,
+                ConversationRecord.organization_id == response.organization_id,
+            )
             .with_for_update()
         )
         joined = result.one_or_none()
@@ -1633,6 +1655,9 @@ class SqlAlchemyConversationUnitOfWork:
                 reason = "AI_SOURCE_MESSAGE_UNAVAILABLE"
             elif source.current_revision != response.source_message_revision:
                 reason = "AI_SOURCE_REVISION_CHANGED"
+            elif not await self._published_sources_current(response.organization_id, account.id, autonomy.evidence_references, now):
+                reason = "AI_PUBLISHED_SOURCE_CHANGED"
+                await self._aggregate_inbound(conversation, source, now)
             else:
                 context = OutboundContext(
                     response.organization_id,
@@ -1679,6 +1704,10 @@ class SqlAlchemyConversationUnitOfWork:
             conversation.external_chat_id,
             response.attempt_count,
         )
+
+    async def _published_sources_current(self, organization_id, account_id, references, now):
+        from ad_ops.domains.ai_runtime.knowledge import source_versions_current
+        return await source_versions_current(self.session, organization_id, account_id, references, now)
 
     async def complete_dispatch(
         self, response_id: uuid.UUID, external_message_id: int, now: datetime

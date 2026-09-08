@@ -15,9 +15,13 @@ from ad_ops.domains.ai_runtime.autonomy import (
     ToolEvidence,
 )
 from ad_ops.domains.ai_runtime.decision import (
+    CONVERSATIONAL_REPLIES,
+    INFORMATION_UNAVAILABLE,
+    INVITE_QUESTION,
     ConversationalDecision,
     DecisionIntent,
     NextAction,
+    RequestedTool,
     RiskLevel,
 )
 from ad_ops.domains.conversations.entities import ConversationMode
@@ -262,3 +266,102 @@ async def test_service_persists_decision_and_records_bounded_metrics() -> None:
     assert snapshot["autonomy.rate"] == 1.0
     assert snapshot["autonomy.latency_ms.total"] == 42
     assert snapshot["autonomy.cost_minor_units.total"] == 3
+
+
+@pytest.mark.parametrize("text", CONVERSATIONAL_REPLIES)
+def test_conversational_replies_need_no_factual_evidence(text) -> None:
+    result = AutonomyPolicyGate().evaluate(
+        candidate(decision(DecisionIntent.CLARIFICATION, text)), context(), now=NOW
+    )
+    assert result.allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [INVITE_QUESTION, "ساعت کاری ما ۹ تا ۱۷ است."])
+async def test_missing_facts_produce_safe_reply_without_sending_unverified_answer(text) -> None:
+    uow = FakeUow(context())
+    original = candidate(decision(DecisionIntent.ORDINARY_QUESTION, text))
+    result = await AutonomousMessagingService(lambda: uow).review(original)
+    assert result.allowed
+    assert AutonomyReason.SAFE_CLARIFICATION_SUBSTITUTED in result.reason_codes
+    assert AutonomyReason.TOOL_EVIDENCE_MISSING in result.reason_codes
+    sent = uow.applied[0]
+    assert sent.decision.customer_message == (
+        INVITE_QUESTION if text == INVITE_QUESTION else INFORMATION_UNAVAILABLE
+    )
+    assert sent.decision_run_id == original.decision_run_id
+    assert original.decision.customer_message == text
+    assert sent.evidence == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"organization_enabled": False},
+        {"account_enabled": False},
+        {"conversation_mode": ConversationMode.AI_DRAFT_ONLY},
+        {"conversation_mode": ConversationMode.HUMAN_ACTIVE},
+        {"conversation_mode": ConversationMode.PAUSED},
+        {"conversation_mode": ConversationMode.CLOSED},
+        {"conversation_version": 5},
+        {"rollout_percentage": 0},
+        {"organization_id": uuid4()},
+    ],
+)
+async def test_safe_substitution_never_bypasses_authorization(overrides) -> None:
+    uow = FakeUow(context(**overrides))
+    original = candidate(decision(DecisionIntent.ORDINARY_QUESTION, "پاسخ بدون منبع"))
+    result = await AutonomousMessagingService(lambda: uow).review(original)
+    assert not result.allowed
+    assert uow.applied[0] == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "risk,confidence,human",
+    [
+        (RiskLevel.HIGH, 0.99, True),
+        (RiskLevel.LOW, 0.4, False),
+        (RiskLevel.LOW, 0.99, True),
+        (RiskLevel.MEDIUM, 0.99, False),
+    ],
+)
+async def test_safe_substitution_keeps_human_and_uncertainty_gates(risk, confidence, human):
+    uow = FakeUow(context())
+    result = await AutonomousMessagingService(lambda: uow).review(
+        candidate(
+            decision(
+                DecisionIntent.ORDINARY_QUESTION,
+                "متن نیازمند بررسی",
+                risk=risk,
+                confidence=confidence,
+                human=human,
+            )
+        )
+    )
+    assert not result.allowed
+
+
+def test_clarification_label_cannot_smuggle_a_factual_answer() -> None:
+    result = AutonomyPolicyGate().evaluate(
+        candidate(decision(DecisionIntent.CLARIFICATION, "ساعت کاری ما ۹ تا ۱۷ است.")), context()
+    )
+    assert not result.allowed
+
+
+@pytest.mark.asyncio
+async def test_ordinary_question_requesting_lookup_gets_safe_reply_without_tool_execution():
+    uow = FakeUow(context())
+    value = decision(DecisionIntent.ORDINARY_QUESTION, INVITE_QUESTION).model_copy(
+        update={
+            "next_action": NextAction.REQUEST_CONTROLLED_TOOL,
+            "requested_tool": RequestedTool.LOOKUP_APPROVED_KNOWLEDGE,
+        }
+    )
+    result = await AutonomousMessagingService(lambda: uow).review(candidate(value))
+    assert result.allowed
+    assert AutonomyReason.INVALID_INTENT_ACTION in result.reason_codes
+    assert AutonomyReason.TOOL_EVIDENCE_MISSING in result.reason_codes
+    assert uow.applied[0].decision.customer_message == INVITE_QUESTION
+    assert uow.applied[0].decision.requested_tool is None

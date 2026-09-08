@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 class DecisionIntent(StrEnum):
     GREETING = "greeting"
+    CLARIFICATION = "clarification"
     ORDINARY_QUESTION = "ordinary_question"
     CAMPAIGN_REQUIREMENTS = "campaign_requirements"
     PLAN_EXPLANATION = "plan_explanation"
@@ -52,12 +53,40 @@ class RiskLevel(StrEnum):
 
 NonEmptyText = Annotated[str, Field(min_length=1, max_length=4000)]
 
+# Application-approved conversational text makes no claims about business facts
+# or completed workflows. Models select a reply; they do not authorize actions.
+INVITE_QUESTION = "حتماً، بفرمایید؛ سؤالتان چیست؟"
+CLARIFY_QUESTION = "لطفاً کمی بیشتر توضیح بدهید تا منظورتان را بهتر متوجه شوم."
+THANK_YOU_REPLY = "خواهش می‌کنم. اگر سؤال دیگری دارید، بفرمایید."
+INFORMATION_UNAVAILABLE = (
+    "برای پاسخ دقیق به این سؤال، اطلاعات تأییدشدهٔ کافی ندارم. "
+    "لطفاً موضوع و جزئیات موردنظرتان را بفرمایید؛ "
+    "برای پاسخ قطعی هم می‌توانید درخواست بررسی کارشناس کنید."
+)
+CONVERSATIONAL_REPLIES = (
+    INVITE_QUESTION,
+    CLARIFY_QUESTION,
+    THANK_YOU_REPLY,
+    INFORMATION_UNAVAILABLE,
+)
+CONVERSATIONAL_INSTRUCTIONS = (
+    "Conversational turns do not require a knowledge lookup. For Persian messages like "
+    "'یه سوال دارم', 'می‌تونم یه سوال بپرسم؟', thanks, or requests for clarification, "
+    "use intent=clarification, next_action=answer, requested_tool=null, risk_level=low, "
+    "requires_human=false. Choose customer_message exactly from these approved replies: "
+    + repr(CONVERSATIONAL_REPLIES)
+    + ". Invite the actual question when it has not been asked. Do not repeatedly ask for "
+    "campaign requirements when the customer wants to ask a question. Factual answers "
+    "still need approved knowledge or live tool facts. Never fabricate missing facts."
+)
+
 
 class ConversationalDecision(BaseModel):
     """Untrusted provider output after strict schema and policy validation."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
+    selected_source_ids: list[str] = Field(default_factory=list, max_length=1)
     intent: DecisionIntent
     confidence: Annotated[float, Field(ge=0, le=1)]
     extracted_requirements: dict[str, JsonValue]

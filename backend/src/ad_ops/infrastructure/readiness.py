@@ -8,6 +8,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import boto3
@@ -71,27 +72,31 @@ class DependencyResources:
         self.redis: redis.Redis = redis.from_url(  # type: ignore[no-untyped-call]
             settings.redis_url.get_secret_value()
         )
-        self.s3 = boto3.client(
-            "s3",
-            endpoint_url=settings.s3_endpoint_url,
-            region_name=settings.s3_region,
-            aws_access_key_id=settings.s3_access_key.get_secret_value(),
-            aws_secret_access_key=settings.s3_secret_key.get_secret_value(),
-            config=BotoConfig(
-                connect_timeout=settings.readiness_timeout_seconds,
-                read_timeout=settings.readiness_timeout_seconds,
-                retries={"max_attempts": 0},
-            ),
-        )
+        self.s3 = None
+        if settings.object_storage_backend == "s3":
+            self.s3 = boto3.client(
+                "s3",
+                endpoint_url=settings.s3_endpoint_url,
+                region_name=settings.s3_region,
+                aws_access_key_id=settings.s3_access_key.get_secret_value(),
+                aws_secret_access_key=settings.s3_secret_key.get_secret_value(),
+                config=BotoConfig(
+                    connect_timeout=settings.readiness_timeout_seconds,
+                    read_timeout=settings.readiness_timeout_seconds,
+                    retries={"max_attempts": 0},
+                ),
+            )
 
     def readiness_service(self) -> ReadinessService:
+        probes = [
+            ReadinessProbe("postgres", self._check_postgres),
+            ReadinessProbe("redis", self._check_redis),
+            ReadinessProbe("object_storage", self._check_object_storage),
+        ]
+        if self._settings.task_backend == "rabbitmq":
+            probes.insert(1, ReadinessProbe("rabbitmq", self._check_rabbitmq))
         return ReadinessService(
-            probes=(
-                ReadinessProbe("postgres", self._check_postgres),
-                ReadinessProbe("rabbitmq", self._check_rabbitmq),
-                ReadinessProbe("redis", self._check_redis),
-                ReadinessProbe("object_storage", self._check_object_storage),
-            ),
+            probes=tuple(probes),
             timeout_seconds=self._settings.readiness_timeout_seconds,
         )
 
@@ -118,4 +123,15 @@ class DependencyResources:
             connection.ensure_connection(max_retries=0)
 
     async def _check_object_storage(self) -> None:
+        if self._settings.object_storage_backend == "local":
+            await asyncio.to_thread(self._ensure_local_storage)
+            return
+        assert self.s3 is not None
         await asyncio.to_thread(self.s3.head_bucket, Bucket=self._settings.s3_bucket)
+
+    def _ensure_local_storage(self) -> None:
+        path = Path(self._settings.local_storage_path).resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".readiness"
+        probe.touch(exist_ok=True)
+        probe.unlink(missing_ok=True)

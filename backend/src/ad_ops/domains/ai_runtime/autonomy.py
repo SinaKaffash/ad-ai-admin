@@ -11,6 +11,8 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from ad_ops.domains.ai_runtime.decision import (
+    CONVERSATIONAL_REPLIES,
+    INFORMATION_UNAVAILABLE,
     ConversationalDecision,
     DecisionIntent,
     NextAction,
@@ -18,7 +20,7 @@ from ad_ops.domains.ai_runtime.decision import (
 )
 from ad_ops.domains.conversations.entities import ConversationMode
 
-POLICY_VERSION = "autonomy-v1"
+POLICY_VERSION = "autonomy-v2"
 MINIMUM_CONFIDENCE = 0.85
 
 
@@ -37,6 +39,7 @@ class AutonomyDisposition(StrEnum):
 
 class AutonomyReason(StrEnum):
     ALLOWED = "ALLOWED"
+    SAFE_CLARIFICATION_SUBSTITUTED = "SAFE_CLARIFICATION_SUBSTITUTED"
     ORGANIZATION_KILL_SWITCH = "ORGANIZATION_KILL_SWITCH"
     ACCOUNT_KILL_SWITCH = "ACCOUNT_KILL_SWITCH"
     CONVERSATION_NOT_AI_ACTIVE = "CONVERSATION_NOT_AI_ACTIVE"
@@ -112,6 +115,7 @@ class AutonomyDecision(BaseModel):
 _ALLOWLIST = frozenset(
     {
         DecisionIntent.GREETING,
+        DecisionIntent.CLARIFICATION,
         DecisionIntent.ORDINARY_QUESTION,
         DecisionIntent.CAMPAIGN_REQUIREMENTS,
         DecisionIntent.PLAN_EXPLANATION,
@@ -209,6 +213,7 @@ class AutonomyPolicyGate:
         decision = candidate.decision
         expected = {
             DecisionIntent.GREETING: NextAction.ANSWER,
+            DecisionIntent.CLARIFICATION: NextAction.ANSWER,
             DecisionIntent.ORDINARY_QUESTION: NextAction.ANSWER,
             DecisionIntent.CAMPAIGN_REQUIREMENTS: NextAction.ASK_FOR_REQUIREMENTS,
             DecisionIntent.PLAN_EXPLANATION: NextAction.ANSWER,
@@ -228,6 +233,12 @@ class AutonomyPolicyGate:
     @staticmethod
     def _validate_evidence_and_claims(candidate: AutonomyCandidate) -> list[AutonomyReason]:
         decision = candidate.decision
+        if decision.intent is DecisionIntent.CLARIFICATION:
+            return (
+                []
+                if decision.customer_message in CONVERSATIONAL_REPLIES
+                else [AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM]
+            )
         if _FORBIDDEN_CLAIMS.search(decision.customer_message.replace("‌", " ")):
             return [AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM]
         evidence_kinds = {item.kind for item in candidate.evidence}
@@ -314,6 +325,57 @@ class AutonomousMessagingService:
                 candidate.organization_id, candidate.response_id
             )
             result = self._gate.evaluate(candidate, context)
+            # An unavailable factual answer must not strand an ordinary customer
+            # turn. Substitute only application-owned text, then recheck every
+            # authorization gate under the same lock. Never send the blocked text.
+            recoverable = {
+                AutonomyReason.INVALID_INTENT_ACTION,
+                AutonomyReason.TOOL_EVIDENCE_MISSING,
+                AutonomyReason.TOOL_EVIDENCE_MISMATCH,
+                AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM,
+                AutonomyReason.INTENT_NOT_ALLOWLISTED,
+            }
+            informational = {
+                DecisionIntent.ORDINARY_QUESTION,
+                DecisionIntent.CLARIFICATION,
+                DecisionIntent.PLAN_EXPLANATION,
+                DecisionIntent.SLOT_AVAILABILITY,
+                DecisionIntent.ORDER_STATUS,
+                DecisionIntent.CAMPAIGN_REQUIREMENTS,
+            }
+            if (
+                not result.allowed
+                and candidate.decision.intent in informational
+                and set(result.reason_codes) <= recoverable
+            ):
+                original_reasons = result.reason_codes
+                replacement = ConversationalDecision(
+                    intent=DecisionIntent.CLARIFICATION,
+                    confidence=candidate.decision.confidence,
+                    extracted_requirements={},
+                    missing_fields=[],
+                    next_action=NextAction.ANSWER,
+                    requested_tool=None,
+                    requires_human=False,
+                    risk_level=RiskLevel.LOW,
+                    customer_message=(
+                        candidate.decision.customer_message
+                        if candidate.decision.customer_message in CONVERSATIONAL_REPLIES
+                        else INFORMATION_UNAVAILABLE
+                    ),
+                )
+                candidate = candidate.model_copy(update={"decision": replacement, "evidence": ()})
+                result = self._gate.evaluate(candidate, context)
+                if result.allowed:
+                    result = result.model_copy(
+                        update={
+                            "reason_codes": (
+                                AutonomyReason.ALLOWED,
+                                AutonomyReason.SAFE_CLARIFICATION_SUBSTITUTED,
+                                *original_reasons,
+                            )
+                        }
+                    )
             await uow.apply_autonomy_decision(candidate, result)
             await uow.commit()
         self._metrics.record_evaluation(result, candidate)

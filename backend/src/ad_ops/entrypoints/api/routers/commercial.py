@@ -1,8 +1,9 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ad_ops.domains.orders.entities import (
@@ -190,6 +191,15 @@ async def review_receipt(
 @router.get("/finance/receipts/{receipt_id}/access", response_model=PrivateObjectAccess)
 async def receipt_access(receipt_id: UUID, request: Request, principal: CurrentPrincipal) -> object:
     return await service(request).receipt_access(principal, receipt_id)
+
+
+@router.get("/receipt-objects/{token}", response_class=FileResponse, include_in_schema=False)
+async def local_receipt_object(token: str, request: Request) -> FileResponse:
+    storage = cast(ApiServices, request.app.state.api_services).local_receipts
+    if storage is None:
+        raise ApplicationError("RECEIPT_ACCESS_INVALID", "Receipt access is unavailable.", 404)
+    path = storage.resolve(token, datetime.now(UTC))
+    return FileResponse(path, filename="receipt", media_type="application/octet-stream")
 
 
 @router.get("/channel-approvals", response_model=list[ChannelApprovalView])

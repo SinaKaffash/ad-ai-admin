@@ -11,6 +11,10 @@ from ad_ops.domains.ai_runtime.provider import (
 )
 
 
+class OpenRouterResponseError(ValueError):
+    """A successful HTTP response did not contain a usable provider completion."""
+
+
 class OpenRouterProvider:
     def __init__(
         self,
@@ -18,11 +22,13 @@ class OpenRouterProvider:
         *,
         endpoint: str = "https://openrouter.ai/api/v1/chat/completions",
         timeout_seconds: float = 30.0,
+        trust_env: bool = False,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self._api_key = api_key
         self._endpoint = endpoint
         self._timeout = timeout_seconds
+        self._trust_env = trust_env
         self._client = client
 
     async def complete(self, request: ProviderRequest) -> ProviderCompletion:
@@ -74,13 +80,31 @@ class OpenRouterProvider:
             fallback.pop("provider")
             response = await self._post(headers, fallback)
         response.raise_for_status()
-        payload = response.json()
-        content = payload["choices"][0]["message"]["content"]
+        try:
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise OpenRouterResponseError("OpenRouter returned a non-object response")
+            choices = payload.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise OpenRouterResponseError("OpenRouter returned no completion choices")
+            message = choices[0].get("message")
+            if not isinstance(message, dict):
+                raise OpenRouterResponseError("OpenRouter returned an invalid completion message")
+            content = message.get("content")
+        except (ValueError, TypeError) as exc:
+            if isinstance(exc, OpenRouterResponseError):
+                raise
+            raise OpenRouterResponseError("OpenRouter returned invalid JSON") from exc
         if not isinstance(content, str):
-            raise ValueError("OpenRouter returned non-text structured output")
-        # Normalize formatting without weakening downstream strict schema validation.
-        output_json = json.dumps(json.loads(content), ensure_ascii=False, separators=(",", ":"))
+            raise OpenRouterResponseError("OpenRouter returned non-text structured output")
+        try:
+            # Normalize formatting without weakening downstream strict schema validation.
+            output_json = json.dumps(json.loads(content), ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise OpenRouterResponseError("OpenRouter returned non-JSON structured output") from exc
         usage = payload.get("usage") or {}
+        if not isinstance(usage, dict):
+            usage = {}
         return ProviderCompletion(
             output_json=output_json,
             provider=request.config.provider,
@@ -95,5 +119,5 @@ class OpenRouterProvider:
     async def _post(self, headers: dict[str, str], body: dict[str, object]) -> httpx.Response:
         if self._client is not None:
             return await self._client.post(self._endpoint, headers=headers, json=body)
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with httpx.AsyncClient(timeout=self._timeout, trust_env=self._trust_env) as client:
             return await client.post(self._endpoint, headers=headers, json=body)

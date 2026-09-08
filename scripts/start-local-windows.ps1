@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$IncludeWebhook
+    [switch]$IncludeWebhook,
+    [switch]$SkipWorker
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,7 +19,10 @@ New-Item -ItemType Directory -Force -Path $runDirectory, $logDirectory | Out-Nul
 
 function Test-LocalPort {
     param([int]$Port)
-    return $null -ne (Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
+    if ($null -ne (Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)) {
+        return $true
+    }
+    return $null -ne (netstat -ano | Select-String -Pattern "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+\d+\s*$" | Select-Object -First 1)
 }
 
 # Make non-AD_OPS secret references available to child processes without putting
@@ -36,7 +40,9 @@ Get-Content -LiteralPath (Join-Path $projectRoot ".env") | ForEach-Object {
 function Wait-LocalListener {
     param(
         [int]$Port,
-        [int]$TimeoutSeconds = 15
+        [System.Diagnostics.Process]$Process,
+        [string]$ErrorLog,
+        [int]$TimeoutSeconds = 30
     )
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -56,6 +62,9 @@ function Wait-LocalListener {
             return [pscustomobject]@{
                 OwningProcess = [int]$netstatListener.Matches[0].Groups[1].Value
             }
+        }
+        if ($null -ne $Process -and $Process.HasExited) {
+            throw "Process exited before opening port $Port. See $ErrorLog"
         }
         Start-Sleep -Milliseconds 200
     } while ((Get-Date) -lt $deadline)
@@ -77,26 +86,99 @@ function Start-LocalProcess {
         return
     }
 
+    # No listener means any prior record for this port-bound process is stale.
+    $pidFile = Join-Path $runDirectory "$Name.pid"
+    Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
+
     $stdout = Join-Path $logDirectory "$Name.stdout.log"
     $stderr = Join-Path $logDirectory "$Name.stderr.log"
     $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList `
         -WorkingDirectory $WorkingDirectory -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    $listener = Wait-LocalListener -Port $Port
+    $listener = Wait-LocalListener -Port $Port -Process $process -ErrorLog $stderr
     $listenerProcess = Get-Process -Id $listener.OwningProcess -ErrorAction Stop
     $record = "$($listenerProcess.Id)|$($listenerProcess.StartTime.ToUniversalTime().Ticks)"
-    Set-Content -LiteralPath (Join-Path $runDirectory "$Name.pid") -Value $record
+    Set-Content -LiteralPath $pidFile -Value $record
     Write-Host "Started $Name (PID $($listenerProcess.Id)); logs: $stderr"
+}
+
+function Start-LocalBackgroundProcess {
+    param(
+        [string]$Name,
+        [string]$FilePath,
+        [string[]]$ArgumentList,
+        [string]$WorkingDirectory
+    )
+
+    $pidFile = Join-Path $runDirectory "$Name.pid"
+    if (Test-Path -LiteralPath $pidFile) {
+        $rawRecord = Get-Content -LiteralPath $pidFile -Raw
+        $parts = if ($null -eq $rawRecord) { @() } else { $rawRecord.Trim().Split("|") }
+        if ($parts.Count -eq 2) {
+            $recordedId = 0
+            $recordedTicks = 0L
+            if ([int]::TryParse($parts[0], [ref]$recordedId) -and
+                [long]::TryParse($parts[1], [ref]$recordedTicks)) {
+                $existing = Get-Process -Id $recordedId -ErrorAction SilentlyContinue
+                try {
+                    if ($null -ne $existing -and
+                        $null -ne $existing.StartTime -and
+                        $existing.StartTime.ToUniversalTime().Ticks -eq $recordedTicks) {
+                        Write-Host "$Name is already running (PID $($existing.Id))"
+                        return
+                    }
+                }
+                catch {
+                    # A stale PID may now belong to a protected Windows service whose
+                    # start time is inaccessible. It is not a process launched by us.
+                }
+            }
+        }
+        Remove-Item -LiteralPath $pidFile
+    }
+
+    $stdout = Join-Path $logDirectory "$Name.stdout.log"
+    $stderr = Join-Path $logDirectory "$Name.stderr.log"
+    $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList `
+        -WorkingDirectory $WorkingDirectory -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    Start-Sleep -Milliseconds 750
+    if ($process.HasExited) {
+        throw "$Name exited during startup. See $stderr"
+    }
+    $record = "$($process.Id)|$($process.StartTime.ToUniversalTime().Ticks)"
+    Set-Content -LiteralPath $pidFile -Value $record
+    Write-Host "Started $Name (PID $($process.Id)); logs: $stderr"
+}
+
+if (-not (Test-LocalPort -Port 11434)) {
+    Start-LocalProcess -Name "ollama" -FilePath "ollama.exe" `
+        -ArgumentList @("serve") -WorkingDirectory $projectRoot -Port 11434
 }
 
 Start-LocalProcess -Name "api" -FilePath $python `
     -ArgumentList @("-m", "ad_ops.entrypoints.windows_server", "api", "--host", "127.0.0.1", "--port", "8000") `
     -WorkingDirectory $projectRoot -Port 8000
 
-if ($IncludeWebhook) {
+$pollingEnabled = -not [string]::IsNullOrWhiteSpace($env:AD_OPS_TELEGRAM_POLLING_ACCOUNT_ID)
+$startWebhook = $IncludeWebhook -or $pollingEnabled
+
+if ($startWebhook) {
     Start-LocalProcess -Name "webhook" -FilePath $python `
         -ArgumentList @("-m", "ad_ops.entrypoints.windows_server", "webhook", "--host", "127.0.0.1", "--port", "8001") `
         -WorkingDirectory $projectRoot -Port 8001
+}
+
+if (-not $SkipWorker) {
+    Start-LocalBackgroundProcess -Name "worker" -FilePath $python `
+        -ArgumentList @("-m", "ad_ops.entrypoints.local_worker") `
+        -WorkingDirectory $projectRoot
+}
+
+if ($pollingEnabled) {
+    Start-LocalBackgroundProcess -Name "telegram-poller" -FilePath $python `
+        -ArgumentList @("-m", "ad_ops.entrypoints.telegram_poller") `
+        -WorkingDirectory $projectRoot
 }
 
 Start-LocalProcess -Name "frontend" -FilePath "npm.cmd" `
@@ -105,4 +187,5 @@ Start-LocalProcess -Name "frontend" -FilePath "npm.cmd" `
 
 Write-Host "Dashboard: http://127.0.0.1:3000"
 Write-Host "API docs:  http://127.0.0.1:8000/docs"
+if ($startWebhook) { Write-Host "Webhook:   http://127.0.0.1:8001/docs" }
 Write-Host "Use .\scripts\stop-local-windows.ps1 to stop processes started by this script."

@@ -1,5 +1,4 @@
 import argparse
-import asyncio
 from unittest.mock import patch
 
 from ad_ops.entrypoints.windows_server import main
@@ -20,5 +19,5 @@ def test_windows_server_passes_selector_loop_to_uvicorn() -> None:
         "ad_ops.entrypoints.api.main:app",
         host="127.0.0.1",
         port=8000,
-        loop=asyncio.SelectorEventLoop,
+        loop="asyncio",
     )

@@ -433,6 +433,7 @@ class SqlAlchemyDraftInputRepository:
                 conversation_version=response.generated_for_version,
                 conversation_mode=conversation.mode,
                 account_name=account.name,
+                account_id=account.id,
                 recent_messages=chronological,
                 customer_message=source_text,
             )

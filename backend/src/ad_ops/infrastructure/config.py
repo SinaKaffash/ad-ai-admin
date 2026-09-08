@@ -3,12 +3,15 @@
 from functools import lru_cache
 from typing import Literal, Self
 from urllib.parse import parse_qs, urlparse
+from uuid import UUID
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["development", "test", "production"]
-AiProvider = Literal["disabled", "openrouter"]
+AiProvider = Literal["disabled", "openrouter", "ollama"]
+TaskBackend = Literal["local", "rabbitmq"]
+ObjectStorageBackend = Literal["local", "s3"]
 
 
 class Settings(BaseSettings):
@@ -34,12 +37,16 @@ class Settings(BaseSettings):
     database_url: SecretStr
     rabbitmq_url: SecretStr
     redis_url: SecretStr
+    task_backend: TaskBackend = "rabbitmq"
 
     s3_endpoint_url: str
     s3_region: str = "us-east-1"
     s3_bucket: str
     s3_access_key: SecretStr
     s3_secret_key: SecretStr
+    object_storage_backend: ObjectStorageBackend = "s3"
+    local_storage_path: str = ".local/storage"
+    public_api_base_url: str = "http://127.0.0.1:8000"
 
     session_hmac_key: SecretStr
     audit_hash_key: SecretStr
@@ -47,9 +54,15 @@ class Settings(BaseSettings):
     telegram_api_base_url: str = "https://api.telegram.org"
     telegram_http_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
     telegram_webhook_max_bytes: int = Field(default=262_144, ge=1024, le=1_048_576)
+    telegram_polling_account_id: UUID | None = None
+    telegram_polling_trust_env: bool = False
+    telegram_polling_token_secret_ref: str = "env:TELEGRAM_BOT_TOKEN_SANDBOX"
+    telegram_polling_webhook_secret_ref: str = "env:TELEGRAM_WEBHOOK_SECRET_SANDBOX"
     ai_provider: AiProvider = "disabled"
     ai_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
     ai_api_key_secret_ref: str = "env:OPENROUTER_API_KEY"
+    ai_trust_env: bool = False
+    ollama_base_url: str = "http://127.0.0.1:11434"
     ai_http_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
     session_ttl_seconds: int = Field(default=43_200, ge=900, le=604_800)
     session_cookie_name: str = "ad_ops_session"
@@ -101,6 +114,14 @@ class Settings(BaseSettings):
             raise ValueError("s3_endpoint_url must be an absolute HTTP(S) URL")
         return value.rstrip("/")
 
+    @field_validator("ollama_base_url", "public_api_base_url")
+    @classmethod
+    def validate_ollama_base_url(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("service base URLs must be absolute HTTP(S) URLs")
+        return value.rstrip("/")
+
     @field_validator("s3_bucket")
     @classmethod
     def validate_s3_bucket(cls, value: str) -> str:
@@ -118,7 +139,11 @@ class Settings(BaseSettings):
             raise ValueError("HMAC keys must contain at least 32 bytes")
         return value
 
-    @field_validator("ai_api_key_secret_ref")
+    @field_validator(
+        "ai_api_key_secret_ref",
+        "telegram_polling_token_secret_ref",
+        "telegram_polling_webhook_secret_ref",
+    )
     @classmethod
     def validate_ai_secret_reference(cls, value: str) -> str:
         name = value.removeprefix("env:")
@@ -138,6 +163,10 @@ class Settings(BaseSettings):
             raise ValueError("publication retry base cannot exceed retry cap")
         if self.environment != "production":
             return self
+        if self.object_storage_backend != "s3":
+            raise ValueError("production object storage must use the S3 backend")
+        if self.telegram_polling_account_id is not None:
+            raise ValueError("Telegram long polling is only available outside production")
 
         secrets = (
             self.database_url.get_secret_value(),
@@ -157,7 +186,9 @@ class Settings(BaseSettings):
         database_tls = database_query.get("sslmode", database_query.get("ssl", []))
         if database_tls != ["verify-full"]:
             raise ValueError("production PostgreSQL must use sslmode=verify-full")
-        if not self.rabbitmq_url.get_secret_value().startswith("amqps://"):
+        if self.task_backend == "rabbitmq" and not self.rabbitmq_url.get_secret_value().startswith(
+            "amqps://"
+        ):
             raise ValueError("production RabbitMQ must use AMQPS")
         if not self.redis_url.get_secret_value().startswith("rediss://"):
             raise ValueError("production Redis must use TLS")

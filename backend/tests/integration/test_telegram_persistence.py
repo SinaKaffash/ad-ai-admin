@@ -1,10 +1,12 @@
 # mypy: disable-error-code="no-untyped-def,no-any-return"
 import hashlib
+import json
 import os
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -279,6 +281,159 @@ async def test_interrupted_send_is_failed_closed_and_handed_to_human(postgres_me
         assert conversation is not None and conversation.mode == "HUMAN_ACTIVE"
     assert recovered == (pending_id,)
     assert failure_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [ConversationMode.AI_ACTIVE, ConversationMode.AI_DRAFT_ONLY])
+@pytest.mark.parametrize(
+    "model_intent,model_text",
+    [
+        ("greeting", "سلام، خوش آمدید."),
+        ("clarification", "حتماً، بفرمایید؛ سؤالتان چیست؟"),
+        ("ordinary_question", "ساعت کاری ما ۹ تا ۱۷ است."),
+    ],
+)
+async def test_ingestion_to_generated_reply_obeys_mode_and_sends_once(
+    postgres_messaging, mode, model_intent, model_text
+):
+    from ad_ops.domains.ai_runtime.autonomy import AutonomousMessagingService
+    from ad_ops.domains.ai_runtime.decision import INFORMATION_UNAVAILABLE
+    from ad_ops.domains.ai_runtime.drafting import DraftDecisionService
+    from ad_ops.domains.ai_runtime.generation import DraftGenerationService
+    from ad_ops.domains.ai_runtime.persistence import (
+        PromptActivationRecord,
+        PromptVersionRecord,
+        SqlAlchemyAutonomyUnitOfWork,
+        SqlAlchemyDecisionTraceStore,
+        SqlAlchemyDraftInputRepository,
+        SqlAlchemyPromptRegistry,
+    )
+    from ad_ops.domains.ai_runtime.policy import IntentDelayPolicy
+    from ad_ops.domains.ai_runtime.provider import ProviderCompletion, ProviderConfig, TokenUsage
+    from ad_ops.domains.ai_runtime.service import ResponseEngine
+
+    factory, account_id, organization_id, _ = postgres_messaging
+    now = datetime.now(UTC)
+    await ingest_fixture(factory, account_id, "business_connection.json", now)
+    await ingest_synthetic_message(factory, account_id, update_id=9101, message_id=92, now=now)
+    async with factory() as uow:
+        conversation = await uow.session.scalar(select(ConversationRecord))
+        conversation.mode = mode.value
+        organization = await uow.session.get(OrganizationRecord, organization_id)
+        organization.autonomous_messaging_enabled = True
+        account = await uow.session.get(MessagingAccountRecord, account_id)
+        account.autonomous_messaging_enabled = True
+        account.autonomous_rollout_percentage = 100
+        prompt_id = uuid.uuid4()
+        uow.session.add(
+            PromptVersionRecord(
+                id=prompt_id,
+                organization_id=organization_id,
+                prompt_key="conversation.decision",
+                version=1,
+                instructions="Return safe JSON.",
+                created_at=now,
+            )
+        )
+        await uow.session.flush()
+        uow.session.add(
+            PromptActivationRecord(
+                id=uuid.uuid4(),
+                organization_id=organization_id,
+                prompt_version_id=prompt_id,
+                activated_at=now,
+            )
+        )
+        await uow.commit()
+    sender = AsyncMock()
+    sender.send.return_value = 10001
+    engine = ResponseEngine(
+        factory, IntentDelayPolicy(), sender=sender, clock=lambda: now + timedelta(seconds=60)
+    )
+    response_ids = await engine.materialize_due_batches()
+    provider = AsyncMock()
+    provider.complete.return_value = ProviderCompletion(
+        output_json=json.dumps(
+            {
+                "intent": model_intent,
+                "confidence": 0.99,
+                "extracted_requirements": {},
+                "missing_fields": [],
+                "next_action": "answer",
+                "requested_tool": None,
+                "requires_human": False,
+                "risk_level": "low",
+                "customer_message": model_text,
+            }
+        ),
+        provider="ollama",
+        model="qwen3.5:4b",
+        config_version="test",
+        usage=TokenUsage(input_tokens=10, output_tokens=10),
+    )
+    sessions = factory._session_factory
+    generator = DraftGenerationService(
+        SqlAlchemyDraftInputRepository(sessions),
+        DraftDecisionService(
+            provider,
+            SqlAlchemyPromptRegistry(sessions),
+            SqlAlchemyDecisionTraceStore(sessions),
+            ProviderConfig(provider="ollama", model="qwen3.5:4b", config_version="test"),
+        ),
+        AutonomousMessagingService(lambda: SqlAlchemyAutonomyUnitOfWork(sessions)),
+    )
+    assert await generator.generate_awaiting() == response_ids
+    assert await generator.generate_awaiting() == ()
+    provider.complete.assert_awaited_once()
+    # Advance past the persisted response delay.
+    dispatcher = ResponseEngine(
+        factory, IntentDelayPolicy(), sender=sender, clock=lambda: now + timedelta(seconds=120)
+    )
+    (response_id,) = response_ids
+    result = await dispatcher.dispatch(response_id)
+    if mode is ConversationMode.AI_ACTIVE:
+        assert result.state == "SENT"
+        sender.send.assert_awaited_once()
+        assert sender.send.call_args.args[0].text == (
+            INFORMATION_UNAVAILABLE if model_intent == "ordinary_question" else model_text
+        )
+    else:
+        assert result.state == "SKIPPED"
+        sender.send.assert_not_awaited()
+    assert (await dispatcher.dispatch(response_id)).state == "SKIPPED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", list(ConversationMode))
+async def test_materialization_preserves_drafts_and_never_bypasses_send_policy(
+    postgres_messaging, mode
+) -> None:
+    from ad_ops.domains.ai_runtime.policy import IntentDelayPolicy
+    from ad_ops.domains.ai_runtime.service import ResponseEngine
+
+    factory, account_id, _, _ = postgres_messaging
+    now = datetime.now(UTC)
+    await ingest_fixture(factory, account_id, "business_connection.json", now)
+    await ingest_synthetic_message(factory, account_id, update_id=9001, message_id=91, now=now)
+    async with factory() as uow:
+        conversation = await uow.session.scalar(select(ConversationRecord))
+        conversation.mode = mode.value
+        await uow.commit()
+    engine = ResponseEngine(factory, IntentDelayPolicy(), clock=lambda: now + timedelta(seconds=60))
+    responses = await engine.materialize_due_batches()
+    assert len(responses) == (
+        1 if mode in {ConversationMode.AI_ACTIVE, ConversationMode.AI_DRAFT_ONLY} else 0
+    )
+    assert await engine.materialize_due_batches() == ()
+    assert await engine.due_response_ids() == ()
+    async with factory() as uow:
+        if responses:
+            response = await uow.session.get(PendingAiResponseRecord, responses[0])
+            assert response.state == "AWAITING_POLICY"
+            assert await uow.authorize_dispatch(response.id, now + timedelta(seconds=120)) is None
+        else:
+            batch = await uow.session.scalar(select(ProcessingBatchRecord))
+            assert batch.state == "CANCELLED"
 
 
 @pytest.mark.asyncio

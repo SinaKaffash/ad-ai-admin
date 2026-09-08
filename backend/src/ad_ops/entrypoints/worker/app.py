@@ -10,6 +10,7 @@ from ad_ops.domains.ai_runtime.autonomy import AutonomousMessagingService
 from ad_ops.domains.ai_runtime.drafting import DraftDecisionService
 from ad_ops.domains.ai_runtime.entities import DispatchWork
 from ad_ops.domains.ai_runtime.generation import DraftGenerationService
+from ad_ops.domains.ai_runtime.knowledge import PublishedKnowledgeReader
 from ad_ops.domains.ai_runtime.persistence import (
     SqlAlchemyAutonomyUnitOfWork,
     SqlAlchemyDecisionTraceStore,
@@ -23,9 +24,9 @@ from ad_ops.domains.conversations.persistence import SqlAlchemyConversationUnitO
 from ad_ops.domains.publishing.persistence import SqlAlchemyPublishingUnitOfWorkFactory
 from ad_ops.domains.publishing.service import OutboxDispatcher, PublicationConsumer
 from ad_ops.entrypoints.event_loop import configure_asyncio_for_psycopg
+from ad_ops.infrastructure.ai_provider import build_ai_provider
 from ad_ops.infrastructure.config import get_settings
 from ad_ops.infrastructure.logging import configure_logging
-from ad_ops.infrastructure.openrouter import OpenRouterProvider
 from ad_ops.infrastructure.publishing import (
     SandboxPublishingAdapter,
     UnavailableProductionPublishingAdapter,
@@ -119,11 +120,7 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
         if operation == "generate":
             if settings.ai_provider == "disabled":
                 return ()
-            secret = EnvironmentSecretResolver().resolve(settings.ai_api_key_secret_ref)
-            provider = OpenRouterProvider(
-                secret,
-                timeout_seconds=settings.ai_http_timeout_seconds,
-            )
+            provider = build_ai_provider(settings)
             decisions = DraftDecisionService(
                 provider,
                 SqlAlchemyPromptRegistry(sessions),
@@ -131,13 +128,14 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
                 ProviderConfig(
                     provider=settings.ai_provider,
                     model=settings.ai_model,
-                    config_version="openrouter-v1",
+                    config_version=f"{settings.ai_provider}-v1",
                 ),
             )
             generator = DraftGenerationService(
                 SqlAlchemyDraftInputRepository(sessions),
                 decisions,
                 AutonomousMessagingService(lambda: SqlAlchemyAutonomyUnitOfWork(sessions)),
+                knowledge=PublishedKnowledgeReader(sessions),
             )
             return await generator.generate_awaiting()
         if operation == "due":

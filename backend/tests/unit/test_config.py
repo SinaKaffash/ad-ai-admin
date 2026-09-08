@@ -14,6 +14,8 @@ def valid_settings(**overrides: object) -> dict[str, object]:
         "s3_bucket": "test-private",
         "s3_access_key": "access-key",
         "s3_secret_key": "secret-key-long",
+        "object_storage_backend": "s3",
+        "telegram_polling_account_id": None,
         "session_hmac_key": "session-hmac-key-at-least-32-bytes",
         "audit_hash_key": "audit-hash-key-at-least-32-bytes",
         "telegram_webhook_hmac_key": "telegram-webhook-key-at-least-32-bytes",
@@ -31,6 +33,20 @@ def test_required_configuration_is_accepted() -> None:
     assert "password" not in repr(settings)
 
 
+def test_local_task_backend_and_ollama_are_accepted() -> None:
+    settings = Settings.model_validate(
+        valid_settings(
+            task_backend="local",
+            ai_provider="ollama",
+            ai_model="qwen3.5:4b",
+            ollama_base_url="http://127.0.0.1:11434/",
+        )
+    )
+
+    assert settings.task_backend == "local"
+    assert settings.ollama_base_url == "http://127.0.0.1:11434"
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -38,6 +54,7 @@ def test_required_configuration_is_accepted() -> None:
         ("rabbitmq_url", "https://rabbitmq.example.test"),
         ("redis_url", "memcached://cache:11211"),
         ("s3_endpoint_url", "minio:9000"),
+        ("ollama_base_url", "127.0.0.1:11434"),
         ("s3_bucket", "INVALID_BUCKET"),
         ("session_hmac_key", "too-short"),
         ("audit_hash_key", "too-short"),
@@ -82,7 +99,8 @@ def test_publication_retry_base_cannot_exceed_cap() -> None:
 
 def test_settings_load_from_prefixed_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for key, value in valid_settings().items():
-        monkeypatch.setenv(f"AD_OPS_{key.upper()}", str(value))
+        if value is not None:
+            monkeypatch.setenv(f"AD_OPS_{key.upper()}", str(value))
 
     settings = get_settings()
 

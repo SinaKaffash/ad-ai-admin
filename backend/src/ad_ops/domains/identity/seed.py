@@ -36,7 +36,11 @@ ROLE_DEFINITIONS: dict[RoleCode, RoleDefinition] = {
             Permission.ACCOUNT_READ,
             Permission.ACCOUNT_MANAGE,
             Permission.CHANNEL_MANAGE,
+            Permission.KNOWLEDGE_MANAGE,
+            Permission.CATALOG_MANAGE,
+            Permission.KNOWLEDGE_READ,
             Permission.CATALOG_READ,
+            Permission.KNOWLEDGE_MANAGE,
             Permission.CATALOG_MANAGE,
             Permission.INVENTORY_READ,
             Permission.INVENTORY_MANAGE,
@@ -59,6 +63,9 @@ ROLE_DEFINITIONS: dict[RoleCode, RoleDefinition] = {
         READ_CONTEXT
         | {
             Permission.CHANNEL_MANAGE,
+            Permission.KNOWLEDGE_MANAGE,
+            Permission.CATALOG_MANAGE,
+            Permission.KNOWLEDGE_READ,
             Permission.CATALOG_READ,
             Permission.INVENTORY_READ,
             Permission.INVENTORY_MANAGE,
@@ -86,6 +93,7 @@ ROLE_DEFINITIONS: dict[RoleCode, RoleDefinition] = {
         "Handles assigned conversations and prepares human-controlled sales records.",
         READ_CONTEXT
         | {
+            Permission.KNOWLEDGE_READ,
             Permission.CATALOG_READ,
             Permission.INVENTORY_READ,
             Permission.CONVERSATION_READ,

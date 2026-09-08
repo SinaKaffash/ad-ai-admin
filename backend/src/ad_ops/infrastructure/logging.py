@@ -3,11 +3,13 @@
 import contextvars
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 CORRELATION_ID = contextvars.ContextVar[str]("correlation_id", default="unassigned")
 _SECRET_KEY_MARKERS = ("authorization", "cookie", "credential", "password", "secret", "token")
+_TELEGRAM_TOKEN_IN_URL = re.compile(r"/bot\d+:[A-Za-z0-9_-]+/")
 
 
 def _is_secret_key(key: str) -> bool:
@@ -28,6 +30,10 @@ def _redact(value: Any) -> Any:
     return value
 
 
+def _redact_message(message: str) -> str:
+    return _TELEGRAM_TOKEN_IN_URL.sub("/bot[REDACTED]/", message)
+
+
 class JsonFormatter(logging.Formatter):
     """Emit one machine-readable JSON object per log record."""
 
@@ -36,7 +42,7 @@ class JsonFormatter(logging.Formatter):
             "timestamp": datetime.now(UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": _redact_message(record.getMessage()),
             "correlation_id": CORRELATION_ID.get(),
         }
         fields = getattr(record, "fields", None)
@@ -54,3 +60,5 @@ def configure_logging(level: str) -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(level)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)

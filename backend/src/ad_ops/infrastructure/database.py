@@ -17,6 +17,7 @@ def load_model_metadata() -> None:
     from ad_ops.domains.advertisements import persistence as _advertisements  # noqa: F401
     from ad_ops.domains.ai_runtime import persistence as _ai_runtime  # noqa: F401
     from ad_ops.domains.audit import persistence as _audit  # noqa: F401
+    from ad_ops.domains.catalog import content_persistence as _content  # noqa: F401
     from ad_ops.domains.catalog import persistence as _catalog  # noqa: F401
     from ad_ops.domains.conversations import persistence as _conversations  # noqa: F401
     from ad_ops.domains.identity import persistence as _identity  # noqa: F401

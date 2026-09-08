@@ -4,8 +4,9 @@ from typing import Annotated, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from ad_ops.domains.catalog.content import toman_to_rial
 from ad_ops.domains.catalog.entities import (
     Constraint,
     DraftData,
@@ -36,12 +37,23 @@ class ConstraintBody(BaseModel):
 class DraftBody(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     description: str | None = Field(default=None, max_length=2000)
-    price_minor_units: int = Field(ge=0)
+    price_minor_units: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    price_toman: str | None = None
     currency: str = Field(min_length=3, max_length=3)
     valid_from: datetime
     valid_to: datetime | None = None
     eligibility_rules: list[RuleBody] = Field(default_factory=list, max_length=100)
     content_constraints: list[ConstraintBody] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def money(self):
+        if self.price_toman is not None:
+            if self.currency != "IRR" or self.price_minor_units is not None:
+                raise ValueError("???? ????? ??? ?? IRR ? ???? ???? ???? ??????? ??????.")
+            self.price_minor_units = toman_to_rial(self.price_toman)
+        if self.price_minor_units is None:
+            raise ValueError("???? ?????? ???.")
+        return self
 
     @field_validator("currency")
     @classmethod
@@ -51,6 +63,7 @@ class DraftBody(BaseModel):
         return value.upper()
 
     def domain(self) -> DraftData:
+        assert self.price_minor_units is not None
         return DraftData(
             self.name,
             self.description,

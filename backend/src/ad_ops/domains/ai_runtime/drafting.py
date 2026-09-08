@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -13,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from ad_ops.domains.ai_runtime.context import DecisionContext, context_sections
 from ad_ops.domains.ai_runtime.decision import (
+    CONVERSATIONAL_INSTRUCTIONS,
     FAIL_CLOSED_DECISION,
     ConversationalDecision,
     DecisionIntent,
@@ -27,6 +29,7 @@ from ad_ops.domains.ai_runtime.provider import (
 
 Clock = Callable[[], datetime]
 Timer = Callable[[], float]
+logger = logging.getLogger(__name__)
 
 
 class DraftStatus(StrEnum):
@@ -114,7 +117,13 @@ class DraftDecisionService:
         else:
             request = ProviderRequest(
                 prompt_version=str(prompt.version),
-                instructions=prompt.instructions,
+                instructions=(
+                    f"{prompt.instructions}\n\n{CONVERSATIONAL_INSTRUCTIONS}\n"
+                    "When approved_knowledge contains an answer, select exactly one matching passage_id "
+                    "in selected_source_ids. Select only supplied IDs. Do not guess channel or source. "
+                    "The application renders factual answers from the chosen source. "
+                    "Use an empty list if no source answers the question or the channel is ambiguous."
+                ),
                 sections=context_sections(context),
                 output_json_schema=ConversationalDecision.model_json_schema(),
                 config=self._config,
@@ -170,6 +179,21 @@ class DraftDecisionService:
             created_at=self._clock(),
         )
         await self._traces.record(trace)
+        logger.log(
+            logging.WARNING if error_code else logging.INFO,
+            "AI decision completed",
+            extra={
+                "fields": {
+                    "decision_run_id": str(run_id),
+                    "provider": self._config.provider,
+                    "model": self._config.model,
+                    "status": status.value,
+                    "latency_ms": trace.latency_ms,
+                    "error_code": error_code,
+                    "error_type": error_type,
+                }
+            },
+        )
         return DraftOutcome(run_id=run_id, status=status, decision=decision)
 
 

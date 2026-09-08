@@ -177,9 +177,37 @@ tracked in [`docs/production-readiness.md`](docs/production-readiness.md).
 
 ## Native Windows test setup (no Docker)
 
-The API and dashboard can be tested natively with PostgreSQL and Redis installed as Windows
-services. Keep application tables out of the administrative `postgres` database by creating a
-dedicated database, then configure the async SQLAlchemy driver explicitly:
+For the existing configured machine, follow [the Windows development runbook](docs/windows-development.md).
+It includes startup, login, Telegram/AI testing, log viewing, and troubleshooting.
+Do not overwrite an existing `.env` with an example.
+
+The complete local test path runs natively with PostgreSQL, Redis, Ollama, and Node.js installed
+on Windows. It uses the durable PostgreSQL polling worker instead of RabbitMQ and private local
+receipt storage instead of S3. Keep application tables out of the administrative `postgres`
+database by creating a dedicated database, then configure the async SQLAlchemy driver explicitly:
+
+### 1. Verify prerequisites
+
+Open PowerShell in the repository root:
+
+```powershell
+python --version       # 3.12 or 3.13
+node --version         # 22.x
+psql --version
+redis-cli --version
+ollama --version
+ollama list            # must contain qwen3.5:4b
+
+Get-Service postgresql*, Redis, RabbitMQ -ErrorAction SilentlyContinue
+Test-NetConnection 127.0.0.1 -Port 5432
+Test-NetConnection 127.0.0.1 -Port 6379
+Test-NetConnection 127.0.0.1 -Port 5672
+```
+
+PostgreSQL and Redis are required for this profile. RabbitMQ may remain running, but
+`AD_OPS_TASK_BACKEND=local` bypasses it during native development.
+
+### 2. Create the database and install dependencies
 
 ```powershell
 psql -h 127.0.0.1 -U postgres -d postgres -W -c "CREATE DATABASE ad_ops;"
@@ -193,11 +221,108 @@ python -m pip install -e ".\backend[dev]"
 Set-Location frontend
 npm ci
 Set-Location ..
+```
+
+If PowerShell blocks virtual-environment activation, run
+`Set-ExecutionPolicy -Scope Process Bypass` in that terminal and activate again. The setting
+expires when the terminal closes.
+
+### 3. Configure `.env`
+
+Keep `.env` local; it is ignored by Git. Start from `.env.windows.example` and set at least:
+
+```dotenv
+AD_OPS_DATABASE_URL=postgresql+psycopg://postgres:YOUR_PASSWORD@127.0.0.1:5432/ad_ops
+AD_OPS_REDIS_URL=redis://127.0.0.1:6379/0
+AD_OPS_TASK_BACKEND=local
+AD_OPS_OBJECT_STORAGE_BACKEND=local
+AD_OPS_LOCAL_STORAGE_PATH=.local/storage
+AD_OPS_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
+AD_OPS_AI_PROVIDER=ollama
+AD_OPS_AI_MODEL=qwen3.5:4b
+AD_OPS_OLLAMA_BASE_URL=http://127.0.0.1:11434
+AD_OPS_SESSION_COOKIE_SECURE=false
+AD_OPS_PRODUCTION_PUBLISHING_ENABLED=false
+```
+
+Generate three different development HMAC values instead of reusing a password:
+
+```powershell
+$bytes = New-Object byte[] 48
+[Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+[Convert]::ToBase64String($bytes)
+```
+
+Run that command three times for `AD_OPS_SESSION_HMAC_KEY`, `AD_OPS_AUDIT_HASH_KEY`, and
+`AD_OPS_TELEGRAM_WEBHOOK_HMAC_KEY`. Never commit `.env` or paste its values into logs/issues.
+
+For Telegram polling, configure secret references so the token is never stored in the database:
+
+```dotenv
+TELEGRAM_BOT_TOKEN_SANDBOX=replace-with-a-new-BotFather-token
+TELEGRAM_WEBHOOK_SECRET_SANDBOX=replace-with-random-letters-digits-underscore-or-hyphen
+AD_OPS_TELEGRAM_POLLING_ACCOUNT_ID=replace-with-messaging-account-uuid
+AD_OPS_TELEGRAM_POLLING_TOKEN_SECRET_REF=env:TELEGRAM_BOT_TOKEN_SANDBOX
+AD_OPS_TELEGRAM_POLLING_WEBHOOK_SECRET_REF=env:TELEGRAM_WEBHOOK_SECRET_SANDBOX
+```
+
+Revoke and regenerate any token that has been pasted into chat before real use.
+
+### 4. Initialize application data
+
+```powershell
 
 python -m alembic -c backend/alembic.ini upgrade head
 python -m ad_ops.entrypoints.cli.seed_rbac
-.\scripts\start-local-windows.ps1
+# First run only; this prompts securely for the owner's password.
+python -m ad_ops.entrypoints.cli.bootstrap_owner `
+  --organization-slug pilot `
+  --organization-name "Pilot Organization" `
+  --email owner@example.com `
+  --display-name "Pilot Owner"
+python -m ad_ops.entrypoints.cli.seed_local_ai --organization-slug pilot
 ```
+
+Create the organization/account through the API or existing seed flow, then attach the token
+reference and webhook-secret digest to its messaging account:
+
+```powershell
+python -m ad_ops.entrypoints.cli.configure_telegram_account `
+  YOUR_MESSAGING_ACCOUNT_UUID `
+  env:TELEGRAM_BOT_TOKEN_SANDBOX
+```
+
+At the secure prompt, enter the same value as `TELEGRAM_WEBHOOK_SECRET_SANDBOX`, then place the
+UUID in `AD_OPS_TELEGRAM_POLLING_ACCOUNT_ID`. In `@BotFather`, enable Business/Secretary Mode;
+then connect the bot from the Telegram Business account and grant at least message-read and reply
+rights. Telegram's official [Business Bots guide](https://core.telegram.org/bots/features#secretary-bots)
+describes that account-side flow.
+
+### 5. Start, inspect, and stop
+
+```powershell
+.\scripts\start-local-windows.ps1
+.\scripts\status-local-windows.ps1
+
+# Follow all logs. Ctrl+C only stops following; the platform keeps running.
+.\scripts\show-local-logs.ps1
+
+# Follow one component, or print recent lines once.
+.\scripts\show-local-logs.ps1 -Name worker -Tail 100
+.\scripts\show-local-logs.ps1 -Name telegram-poller -Tail 100
+.\scripts\show-local-logs.ps1 -Name api -Tail 100 -NoFollow
+
+.\scripts\stop-local-windows.ps1
+```
+
+Set `AD_OPS_TASK_BACKEND=local`, `AD_OPS_OBJECT_STORAGE_BACKEND=local`, and
+`AD_OPS_AI_PROVIDER=ollama` in `.env`; set `AD_OPS_AI_MODEL` to an installed model such as
+`qwen3.5:4b`. The startup script starts `ollama serve` when port 11434 is not already listening,
+as well as the native worker, API, and dashboard.
+When `AD_OPS_TELEGRAM_POLLING_ACCOUNT_ID` is set, it also starts the local webhook and a
+development polling bridge for the four supported Telegram Business update types. This permits
+local testing without an HTTPS tunnel; do not run the poller alongside a configured Telegram
+webhook.
 
 If `ad_ops` already exists, skip the `CREATE DATABASE` command. Open
 <http://127.0.0.1:3000> for the dashboard and <http://127.0.0.1:8000/docs> for the API. Add
@@ -205,15 +330,20 @@ If `ad_ops` already exists, skip the `CREATE DATABASE` command. Open
 under ignored `.local/`; stop only those recorded processes with
 `.\scripts\stop-local-windows.ps1`.
 
+If the dashboard fails with `spawn EPERM`, close stale Node processes, ensure endpoint-security
+software is not blocking child Node processes, remove `frontend/.next`, and retry from a normal
+PowerShell terminal. Find port conflicts with `netstat -ano | findstr :3000` (and similarly for
+ports 8000 and 8001).
+
 The supplied PostgreSQL URL must therefore take the form
 `postgresql+psycopg://postgres:<password>@127.0.0.1:5432/ad_ops`. A URL beginning with plain
 `postgresql://` is rejected because this application uses SQLAlchemy's async engine.
 
-RabbitMQ and S3-compatible storage are still required for workers, receipt uploads, publishing
-jobs, and a fully green `/health/ready` response. Without them, the API, authentication, catalog,
-inventory, inbox, and dashboard remain usable for focused local testing, while readiness reports
-the missing dependencies honestly. Do not start Celery until a native RabbitMQ service is
-configured.
+RabbitMQ is not contacted when the task backend is `local`. The polling worker processes the same
+durable response and publishing records every two seconds. Local receipt objects live under the
+ignored `.local/storage` directory and are exposed only through short-lived signed links. These
+two development backends are intentionally rejected for production object storage; use RabbitMQ,
+Celery, and private S3-compatible storage for deployment.
 
 ## Frontend development and validation
 

@@ -1,7 +1,6 @@
 """Run an HTTP entry point with psycopg-compatible asyncio behavior on Windows."""
 
 import argparse
-import asyncio
 
 import uvicorn
 
@@ -28,7 +27,7 @@ def main() -> None:
         APPLICATIONS[args.application],
         host=args.host,
         port=args.port,
-        loop=asyncio.SelectorEventLoop,
+        loop="asyncio",
     )
 
 

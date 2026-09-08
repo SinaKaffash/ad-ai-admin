@@ -1,9 +1,11 @@
-from datetime import UTC, datetime
+import shutil
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
-from ad_ops.infrastructure.receipt_storage import S3ReceiptStorage
+from ad_ops.infrastructure.receipt_storage import LocalReceiptStorage, S3ReceiptStorage
 from ad_ops.shared.errors import ApplicationError
 
 
@@ -55,3 +57,31 @@ async def test_spoofed_or_oversized_receipt_is_rejected_before_storage() -> None
     assert spoofed.value.code == "RECEIPT_CONTENT_TYPE_MISMATCH"
     assert oversized.value.code == "RECEIPT_SIZE_INVALID"
     assert client.puts == []
+
+
+@pytest.mark.asyncio
+async def test_local_receipt_access_is_signed_and_expires() -> None:
+    now = datetime.now(UTC)
+    root = Path("backend/.test-artifacts") / str(uuid4())
+    storage = LocalReceiptStorage(
+        str(root),
+        "local-receipt-signing-key-at-least-32-bytes",
+        "http://127.0.0.1:8000",
+        max_bytes=1024,
+        access_ttl_seconds=120,
+    )
+    stored = await storage.store(
+        organization_id=uuid4(),
+        receipt_id=uuid4(),
+        content_type="image/png",
+        data=b"\x89PNG\r\n\x1a\ncontent",
+    )
+    access = await storage.access(stored.object_key, now)
+    token = access.url.rsplit("/", 1)[1]
+
+    assert storage.resolve(token, now).read_bytes() == b"\x89PNG\r\n\x1a\ncontent"
+    with pytest.raises(ApplicationError):
+        storage.resolve(f"{token[:-1]}0", now)
+    with pytest.raises(ApplicationError):
+        storage.resolve(token, now + timedelta(seconds=121))
+    shutil.rmtree(root)
