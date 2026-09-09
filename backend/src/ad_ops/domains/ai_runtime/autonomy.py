@@ -63,6 +63,7 @@ class ToolEvidence(BaseModel):
     kind: EvidenceKind
     source_tool: str = Field(min_length=1, max_length=80)
     source_version: str = Field(min_length=1, max_length=120)
+    source_versions: tuple[str, ...] = Field(default=(), max_length=8)
     customer_safe_text: str = Field(min_length=1, max_length=4000)
 
 
@@ -335,17 +336,8 @@ class AutonomousMessagingService:
                 AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM,
                 AutonomyReason.INTENT_NOT_ALLOWLISTED,
             }
-            informational = {
-                DecisionIntent.ORDINARY_QUESTION,
-                DecisionIntent.CLARIFICATION,
-                DecisionIntent.PLAN_EXPLANATION,
-                DecisionIntent.SLOT_AVAILABILITY,
-                DecisionIntent.ORDER_STATUS,
-                DecisionIntent.CAMPAIGN_REQUIREMENTS,
-            }
             if (
                 not result.allowed
-                and candidate.decision.intent in informational
                 and set(result.reason_codes) <= recoverable
             ):
                 original_reasons = result.reason_codes

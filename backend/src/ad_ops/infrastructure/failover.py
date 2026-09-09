@@ -1,0 +1,128 @@
+"""Ordered, read-only failover for structured AI completions."""
+
+import asyncio
+import logging
+from collections.abc import Sequence
+
+from ad_ops.domains.ai_runtime.provider import (
+    AIProvider,
+    ProviderCompletion,
+    ProviderConfig,
+    ProviderRequest,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class AIProviderFailoverError(RuntimeError):
+    """No configured provider could produce a usable completion."""
+
+
+class FailoverProvider:
+    """Try independently configured providers in order without exposing failure details.
+
+    Completion generation is read-only.  Each attempt receives its own immutable
+    model configuration, which means the returned trace identifies the model that
+    actually generated the decision instead of merely the preferred model.
+    """
+
+    def __init__(
+        self,
+        attempts: Sequence[tuple[AIProvider, ProviderConfig]],
+        *,
+        openrouter_attempt_timeout_seconds: float = 30.0,
+    ) -> None:
+        if not attempts:
+            raise ValueError("at least one AI provider attempt is required")
+        if openrouter_attempt_timeout_seconds <= 0:
+            raise ValueError("OpenRouter attempt timeout must be positive")
+        self._attempts = tuple(attempts)
+        self._openrouter_attempt_timeout_seconds = openrouter_attempt_timeout_seconds
+
+    async def complete(self, request: ProviderRequest) -> ProviderCompletion:
+        last_error: Exception | None = None
+        total_attempts = len(self._attempts)
+        for attempt_number, (provider, identity) in enumerate(self._attempts, start=1):
+            try:
+                config = request.config.model_copy(
+                    update={
+                        "provider": identity.provider,
+                        "model": identity.model,
+                        "config_version": identity.config_version,
+                    }
+                )
+                attempt_request = request.model_copy(update={"config": config})
+                completion = await self._complete_attempt(
+                    provider, attempt_request, identity.provider
+                )
+                self._validate_completion_identity(completion, identity)
+                if request.completion_validator is not None:
+                    request.completion_validator(completion)
+                logger.info(
+                    "AI model completion selected",
+                    extra={
+                        "fields": {
+                            "provider": identity.provider,
+                            "model": identity.model,
+                            "attempt": attempt_number,
+                            "attempt_count": total_attempts,
+                            "mechanism": _selection_mechanism(identity.provider, attempt_number),
+                        }
+                    },
+                )
+                return completion.model_copy(
+                    update={"mechanism": _selection_mechanism(identity.provider, attempt_number)}
+                )
+            except Exception as exc:  # network, quota, model and malformed-output failures
+                last_error = exc
+                logger.warning(
+                    "AI model attempt rejected; trying fallback",
+                    extra={
+                        "fields": {
+                            "provider": identity.provider,
+                            "model": identity.model,
+                            "attempt": attempt_number,
+                            "attempt_count": total_attempts,
+                            "mechanism": _failure_mechanism(identity.provider),
+                            "error_type": type(exc).__name__,
+                        }
+                    },
+                )
+        raise AIProviderFailoverError("all configured AI providers failed") from last_error
+
+    async def _complete_attempt(
+        self, provider: AIProvider, request: ProviderRequest, provider_name: str
+    ) -> ProviderCompletion:
+        if provider_name == "openrouter":
+            return await asyncio.wait_for(
+                provider.complete(request), timeout=self._openrouter_attempt_timeout_seconds
+            )
+        return await provider.complete(request)
+
+    @staticmethod
+    def _validate_completion_identity(
+        completion: ProviderCompletion, expected: ProviderConfig
+    ) -> None:
+        """Reject a completion whose trace does not match the attempted model.
+
+        Provider adapters must report the request configuration verbatim.  Keeping
+        this boundary here prevents a bad adapter response from being recorded as
+        an unrelated model or provider, and lets the next configured attempt run.
+        """
+
+        actual = (completion.provider, completion.model, completion.config_version)
+        required = (expected.provider, expected.model, expected.config_version)
+        if actual != required:
+            raise ValueError("provider completion identity did not match requested model")
+
+
+def _selection_mechanism(provider: str, attempt_number: int) -> str:
+    if provider == "ollama":
+        return "local_qwen_fallback"
+    if attempt_number == 1:
+        return "primary_api"
+    return "api_model_failover"
+
+
+def _failure_mechanism(provider: str) -> str:
+    return "local_qwen_fallback_failed" if provider == "ollama" else "api_model_failover"

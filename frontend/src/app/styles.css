@@ -275,6 +275,22 @@ button {
   font-weight: 750;
 }
 
+.catalog-import { display: grid; gap: 20px; max-width: 940px; margin: 28px auto; }
+.import-hero, .import-card, .preview-card { padding: 28px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); }
+.import-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; background: linear-gradient(135deg, #eef6f0, #fff); }
+.import-hero h3 { margin-top: 8px; font-size: 1.45rem; }
+.import-hero p:last-child, .preview-card > p { margin-top: 10px; color: var(--muted); line-height: 1.7; }
+.import-card { display: grid; gap: 18px; }
+.import-card label { display: grid; gap: 8px; font-weight: 700; }
+.import-card select { padding: 11px; border: 1px solid var(--line); border-radius: 9px; background: #fff; font: inherit; }
+.drop-zone { padding: 22px; border: 1px dashed #8eada0; border-radius: 12px; background: #fbfdfb; cursor: pointer; }
+.drop-zone input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.drop-zone small { color: var(--muted); font-weight: 400; }
+.preview-card ul { display: grid; gap: 7px; margin: 16px 0; padding-right: 20px; color: var(--muted); }
+.catalog-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 22px; }
+.catalog-stats article { display: grid; gap: 5px; padding: 15px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); }
+.catalog-stats strong { font-size: 1.35rem; }
+
 .centered-page {
   display: grid;
   min-height: 100vh;

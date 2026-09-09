@@ -20,6 +20,10 @@ def valid_settings(**overrides: object) -> dict[str, object]:
         "audit_hash_key": "audit-hash-key-at-least-32-bytes",
         "telegram_webhook_hmac_key": "telegram-webhook-key-at-least-32-bytes",
         "session_cookie_secure": False,
+        # Keep tests deterministic even if a developer's local .env overrides
+        # the deployment defaults.
+        "ai_http_timeout_seconds": 120,
+        "ai_openrouter_attempt_timeout_seconds": 90,
     }
     values.update(overrides)
     return values
@@ -47,6 +51,20 @@ def test_local_task_backend_and_ollama_are_accepted() -> None:
     assert settings.ollama_base_url == "http://127.0.0.1:11434"
 
 
+def test_openrouter_model_priority_and_local_fallback_are_configurable() -> None:
+    settings = Settings.model_validate(
+        valid_settings(
+            ai_provider="openrouter",
+            ai_openrouter_models="first/model, second/model ",
+            ai_fallback_model="qwen3.5:4b",
+        )
+    )
+
+    assert settings.ai_openrouter_models == "first/model,second/model"
+    assert settings.openrouter_model_priority == ("first/model", "second/model")
+    assert settings.ai_fallback_model == "qwen3.5:4b"
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -68,6 +86,8 @@ def test_local_task_backend_and_ollama_are_accepted() -> None:
         ("receipt_access_ttl_seconds", 901),
         ("publication_max_attempts", 0),
         ("publication_retry_base_seconds", 0),
+        ("ai_openrouter_models", "first,first"),
+        ("ai_openrouter_attempt_timeout_seconds", 0),
     ],
 )
 def test_invalid_dependency_configuration_is_rejected(field: str, value: str) -> None:
@@ -88,6 +108,20 @@ def test_quiet_window_cannot_exceed_aggregation_limit() -> None:
         Settings.model_validate(
             valid_settings(inbound_quiet_window_seconds=13, inbound_max_aggregation_seconds=12)
         )
+
+
+def test_openrouter_attempt_timeout_cannot_exceed_http_timeout() -> None:
+    with pytest.raises(ValidationError):
+        Settings.model_validate(
+            valid_settings(ai_http_timeout_seconds=20, ai_openrouter_attempt_timeout_seconds=21)
+        )
+
+
+def test_openrouter_defaults_allow_a_ninety_second_model_attempt() -> None:
+    settings = Settings.model_validate(valid_settings())
+
+    assert settings.ai_openrouter_attempt_timeout_seconds == 90
+    assert settings.ai_http_timeout_seconds >= 90
 
 
 def test_publication_retry_base_cannot_exceed_cap() -> None:

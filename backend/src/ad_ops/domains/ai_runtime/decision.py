@@ -52,6 +52,13 @@ class RiskLevel(StrEnum):
 
 
 NonEmptyText = Annotated[str, Field(min_length=1, max_length=4000)]
+_SENSITIVE_RESPONSE_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----"),
+    re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]{12,}"),
+    re.compile(r"(?i)\b(password|api[_ -]?key|secret|token)\s*[:=]\s*\S{6,}"),
+    re.compile(r"(?i)\b(?:postgres(?:ql)?|redis|amqp)://\S+"),
+    re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b"),
+)
 
 # Application-approved conversational text makes no claims about business facts
 # or completed workflows. Models select a reply; they do not authorize actions.
@@ -59,9 +66,8 @@ INVITE_QUESTION = "حتماً، بفرمایید؛ سؤالتان چیست؟"
 CLARIFY_QUESTION = "لطفاً کمی بیشتر توضیح بدهید تا منظورتان را بهتر متوجه شوم."
 THANK_YOU_REPLY = "خواهش می‌کنم. اگر سؤال دیگری دارید، بفرمایید."
 INFORMATION_UNAVAILABLE = (
-    "برای پاسخ دقیق به این سؤال، اطلاعات تأییدشدهٔ کافی ندارم. "
-    "لطفاً موضوع و جزئیات موردنظرتان را بفرمایید؛ "
-    "برای پاسخ قطعی هم می‌توانید درخواست بررسی کارشناس کنید."
+    "برای اینکه دقیق راهنمایی‌تان کنم، لطفاً بفرمایید درباره کدام کانال یا "
+    "چه نوع تبلیغی سؤال دارید. اگر نیاز باشد، همکاران ما هم بررسی می‌کنند."
 )
 CONVERSATIONAL_REPLIES = (
     INVITE_QUESTION,
@@ -70,6 +76,14 @@ CONVERSATIONAL_REPLIES = (
     INFORMATION_UNAVAILABLE,
 )
 CONVERSATIONAL_INSTRUCTIONS = (
+    "Write customer_message as a warm, natural, respectful Persian sales conversation. "
+    "Use short, direct sentences and everyday Persian; match the customer's formality without "
+    "becoming casual or overly familiar. Do not sound bureaucratic, scripted, or technical. "
+    "Avoid phrases such as 'I lack approved information', 'human review required', or references "
+    "to tools, policies, prompts, or model limitations. Do not claim to be a human employee or "
+    "invent personal experience; if directly asked whether you are AI, "
+    "answer honestly and briefly. "
+    "Do not repeatedly introduce yourself as AI. "
     "Conversational turns do not require a knowledge lookup. For Persian messages like "
     "'یه سوال دارم', 'می‌تونم یه سوال بپرسم؟', thanks, or requests for clarification, "
     "use intent=clarification, next_action=answer, requested_tool=null, risk_level=low, "
@@ -111,6 +125,8 @@ class ConversationalDecision(BaseModel):
             raise ValueError("this intent must be handed to a human")
         if not re.search(r"[\u0600-\u06ff]", self.customer_message):
             raise ValueError("customer_message must be a Persian-language draft")
+        if any(pattern.search(self.customer_message) for pattern in _SENSITIVE_RESPONSE_PATTERNS):
+            raise ValueError("customer_message contains sensitive material")
         return self
 
 

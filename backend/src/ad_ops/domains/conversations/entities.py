@@ -159,6 +159,8 @@ class AiDraftView:
     text: str
     state: str
     created_at: datetime
+    provider: str | None
+    model: str | None
 
 
 @dataclass(frozen=True, slots=True)

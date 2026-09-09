@@ -4,10 +4,15 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request
+from pydantic import BaseModel, Field
 
+from ad_ops.domains.ai_runtime.knowledge import PublishedKnowledgeReader
+from ad_ops.domains.ai_runtime.preview import PreviewInput, preview_answer
+from ad_ops.domains.ai_runtime.provider import ProviderConfig
 from ad_ops.domains.catalog.content import ContentCreate, ContentEdit, PublishCommand
 from ad_ops.entrypoints.api.routers.catalog import RevisionBody
 from ad_ops.entrypoints.api.routers.identity import CurrentPrincipal, require_csrf
+from ad_ops.infrastructure.ai_provider import build_ai_provider
 
 router = APIRouter(prefix="/v1", tags=["workspace"])
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=160)]
@@ -18,6 +23,22 @@ def service(request: Request):
     return request.app.state.api_services.workspace
 
 
+class CatalogImportPreviewBody(BaseModel):
+    account_id: UUID
+    workbook_base64: str = Field(min_length=4, max_length=14_000_000)
+
+
+class CatalogImportCommitBody(CatalogImportPreviewBody):
+    filename: str = Field(default="telegram_channels_catalog.xlsx", min_length=1, max_length=255)
+    digest: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
+
+
+def importer(request: Request):
+    value = request.app.state.api_services.catalog_import
+    assert value is not None
+    return value
+
+
 @router.get("/workspace/permissions")
 async def permissions(request: Request, principal: CurrentPrincipal):
     return await service(request).read("capabilities", principal)
@@ -26,6 +47,69 @@ async def permissions(request: Request, principal: CurrentPrincipal):
 @router.get("/workspace/overview")
 async def overview(request: Request, principal: CurrentPrincipal):
     return await service(request).read("overview", principal)
+
+
+@router.post("/workspace/catalog-import/preview")
+async def catalog_import_preview(
+    body: CatalogImportPreviewBody, request: Request, principal: CurrentPrincipal, csrf: Csrf = None
+):
+    require_csrf(request, principal, csrf)
+    from ad_ops.domains.catalog.importer import decode_workbook
+
+    return await importer(request).preview(
+        principal, body.account_id, decode_workbook(body.workbook_base64)
+    )
+
+
+@router.post("/workspace/catalog-import/commit")
+async def catalog_import_commit(
+    body: CatalogImportCommitBody,
+    request: Request,
+    principal: CurrentPrincipal,
+    key: Key,
+    csrf: Csrf = None,
+):
+    require_csrf(request, principal, csrf)
+    from ad_ops.domains.catalog.importer import decode_workbook
+
+    return await importer(request).commit(
+        principal,
+        body.account_id,
+        body.filename,
+        decode_workbook(body.workbook_base64),
+        body.digest,
+    )
+
+
+@router.get("/workspace/catalog-search")
+async def catalog_search(
+    request: Request,
+    principal: CurrentPrincipal,
+    account_id: UUID,
+    query: str = Query(min_length=1, max_length=500),
+    channel_id: UUID | None = None,
+):
+    """Customer-safe, published catalog facts for the manager dashboard."""
+    from ad_ops.domains.catalog.workspace_persistence import WorkspaceRepository
+    from ad_ops.domains.identity.permissions import Permission
+
+    async with WorkspaceRepository(service(request).sessions) as repository:
+        await repository.require(principal, Permission.CATALOG_READ, channel_id)
+    facts = await PublishedKnowledgeReader(service(request).sessions).retrieve(
+        principal.organization_id, account_id, query, channel_id
+    )
+    return {
+        "items": [
+            {
+                "id": fact.id,
+                "channel_id": str(fact.channel_id) if fact.channel_id else None,
+                "title": fact.title,
+                "text": fact.text,
+                "kind": fact.kind,
+            }
+            for fact in facts
+        ]
+    }
 
 
 @router.get("/accounts")
@@ -156,14 +240,21 @@ async def replace(
         "replace_plan", principal, key=key, version_id=version_id, revision=body.expected_revision
     )
 
-from ad_ops.domains.ai_runtime.preview import PreviewInput, preview_answer
-from ad_ops.domains.ai_runtime.provider import ProviderConfig
-from ad_ops.infrastructure.ai_provider import build_ai_provider
 
 @router.post("/workspace/ai-preview")
-async def ai_preview(body: PreviewInput, request: Request, principal: CurrentPrincipal, csrf: Csrf = None):
+async def ai_preview(
+    body: PreviewInput, request: Request, principal: CurrentPrincipal, csrf: Csrf = None
+):
     require_csrf(request, principal, csrf)
     settings = request.app.state.settings
-    return await preview_answer(service(request).sessions, build_ai_provider(settings),
-        ProviderConfig(provider=settings.ai_provider, model=settings.ai_model, config_version="published-catalog-v1"),
-        principal, body)
+    return await preview_answer(
+        service(request).sessions,
+        build_ai_provider(settings),
+        ProviderConfig(
+            provider=settings.ai_provider,
+            model=settings.ai_model,
+            config_version="published-catalog-v1",
+        ),
+        principal,
+        body,
+    )

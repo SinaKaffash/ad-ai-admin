@@ -365,3 +365,15 @@ async def test_ordinary_question_requesting_lookup_gets_safe_reply_without_tool_
     assert AutonomyReason.TOOL_EVIDENCE_MISSING in result.reason_codes
     assert uow.applied[0].decision.customer_message == INVITE_QUESTION
     assert uow.applied[0].decision.requested_tool is None
+
+
+@pytest.mark.asyncio
+async def test_low_risk_unsupported_intent_gets_safe_clarification_instead_of_stalling():
+    uow = FakeUow(context())
+    value = decision(DecisionIntent.DISCOUNT_REQUEST, "برای من تخفیف بگذارید.")
+
+    result = await AutonomousMessagingService(lambda: uow).review(candidate(value))
+
+    assert result.allowed
+    assert AutonomyReason.SAFE_CLARIFICATION_SUBSTITUTED in result.reason_codes
+    assert uow.applied[0].decision.customer_message == INFORMATION_UNAVAILABLE

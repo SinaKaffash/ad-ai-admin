@@ -22,6 +22,6 @@ class EnvironmentSecretResolver:
         value = os.getenv(name)
         if not value:
             raise ApplicationError(
-                "SECRET_UNAVAILABLE", "The messaging credential is unavailable.", 503
+                "SECRET_UNAVAILABLE", "A configured runtime credential is unavailable.", 503
             )
         return value

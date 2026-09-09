@@ -1,10 +1,16 @@
 """Construct the configured AI provider without leaking provider details into domains."""
 
-from ad_ops.domains.ai_runtime.provider import AIProvider
+import logging
+
+from ad_ops.domains.ai_runtime.provider import AIProvider, ProviderConfig
 from ad_ops.infrastructure.config import Settings
+from ad_ops.infrastructure.failover import FailoverProvider
 from ad_ops.infrastructure.ollama import OllamaProvider
 from ad_ops.infrastructure.openrouter import OpenRouterProvider
 from ad_ops.infrastructure.secrets import EnvironmentSecretResolver
+from ad_ops.shared.errors import ApplicationError
+
+logger = logging.getLogger(__name__)
 
 
 def build_ai_provider(settings: Settings) -> AIProvider:
@@ -15,10 +21,44 @@ def build_ai_provider(settings: Settings) -> AIProvider:
             trust_env=settings.ai_trust_env,
         )
     if settings.ai_provider == "openrouter":
-        secret = EnvironmentSecretResolver().resolve(settings.ai_api_key_secret_ref)
-        return OpenRouterProvider(
-            secret,
-            timeout_seconds=settings.ai_http_timeout_seconds,
-            trust_env=settings.ai_trust_env,
+        attempts: list[tuple[AIProvider, ProviderConfig]] = []
+        try:
+            secret = EnvironmentSecretResolver().resolve(settings.ai_api_key_secret_ref)
+        except ApplicationError as exc:
+            if exc.code != "SECRET_UNAVAILABLE":
+                raise
+            logger.warning(
+                "OpenRouter credential unavailable; using local AI fallback",
+                extra={"fields": {"error_code": exc.code, "provider": "openrouter"}},
+            )
+        else:
+            openrouter = OpenRouterProvider(
+                secret,
+                timeout_seconds=settings.ai_http_timeout_seconds,
+                trust_env=settings.ai_trust_env,
+            )
+            attempts.extend(
+                (openrouter, _config("openrouter", model))
+                for model in settings.openrouter_model_priority
+            )
+        attempts.append(
+            (
+                OllamaProvider(
+                    base_url=settings.ollama_base_url,
+                    timeout_seconds=settings.ai_http_timeout_seconds,
+                    trust_env=settings.ai_trust_env,
+                ),
+                _config("ollama", settings.ai_fallback_model),
+            )
+        )
+        return FailoverProvider(
+            attempts,
+            openrouter_attempt_timeout_seconds=settings.ai_openrouter_attempt_timeout_seconds,
         )
     raise ValueError("AI provider is disabled")
+
+
+def _config(provider: str, model: str) -> ProviderConfig:
+    """Build the per-attempt metadata; request generation owns sampling defaults."""
+
+    return ProviderConfig(provider=provider, model=model, config_version=f"{provider}-v1")

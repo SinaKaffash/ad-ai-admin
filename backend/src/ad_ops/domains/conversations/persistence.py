@@ -1150,15 +1150,35 @@ class SqlAlchemyConversationUnitOfWork:
                 .order_by(InternalNoteRecord.created_at.desc())
             )
         ).all()
+        # Import lazily: ai_runtime persistence depends on this module for the
+        # response records, while the inbox only needs these immutable trace
+        # identifiers when an authorized user opens a conversation.
+        from ad_ops.domains.ai_runtime.persistence import (
+            AutonomyDecisionRecord,
+            DecisionTraceRecord,
+        )
+
         ai_drafts = (
-            await self.session.scalars(
-                select(PendingAiResponseRecord)
+            await self.session.execute(
+                select(
+                    PendingAiResponseRecord,
+                    DecisionTraceRecord.provider,
+                    DecisionTraceRecord.model,
+                )
+                .outerjoin(
+                    AutonomyDecisionRecord,
+                    AutonomyDecisionRecord.response_id == PendingAiResponseRecord.id,
+                )
+                .outerjoin(
+                    DecisionTraceRecord,
+                    DecisionTraceRecord.id == AutonomyDecisionRecord.decision_run_id,
+                )
                 .where(
                     PendingAiResponseRecord.conversation_id == conversation.id,
-                    PendingAiResponseRecord.state.in_(("DRAFT_ONLY", "HUMAN_REVIEW")),
+                    PendingAiResponseRecord.autonomy_decision_id.is_not(None),
                 )
                 .order_by(PendingAiResponseRecord.created_at.desc())
-                .limit(10)
+                .limit(20)
             )
         ).all()
         self._audit(
@@ -1175,7 +1195,8 @@ class SqlAlchemyConversationUnitOfWork:
             messages,
             tuple(self._note_view(note) for note in notes),
             tuple(
-                AiDraftView(item.id, item.text, item.state, item.created_at) for item in ai_drafts
+                AiDraftView(item.id, item.text, item.state, item.created_at, provider, model)
+                for item, provider, model in ai_drafts
             ),
             page_rows[-1].id if len(rows) > limit else None,
         )

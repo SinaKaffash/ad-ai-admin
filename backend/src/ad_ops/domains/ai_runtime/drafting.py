@@ -18,10 +18,12 @@ from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
     ConversationalDecision,
     DecisionIntent,
+    NextAction,
 )
 from ad_ops.domains.ai_runtime.ports import DecisionTraceStore, PromptRegistry
 from ad_ops.domains.ai_runtime.provider import (
     AIProvider,
+    ProviderCompletion,
     ProviderConfig,
     ProviderRequest,
     TokenUsage,
@@ -43,6 +45,9 @@ class DraftOutcome(BaseModel):
     run_id: UUID
     status: DraftStatus
     decision: ConversationalDecision
+    provider: str
+    model: str
+    mechanism: str
     autonomous_send_enabled: bool = False
 
 
@@ -99,7 +104,15 @@ class DraftDecisionService:
         conversation_id: UUID,
         conversation_version: int,
         context: DecisionContext,
+        application_decision: ConversationalDecision | None = None,
     ) -> DraftOutcome:
+        """Create an auditable draft from a provider or verified application fact.
+
+        ``application_decision`` is deliberately narrow: callers may use it only for
+        text assembled from an already-authorized application fact.  It still crosses
+        the same decision and trace boundary as a provider result, but does not waste
+        a network/model attempt before returning a deterministic answer.
+        """
         if conversation_version <= 0:
             raise ValueError("conversation_version must be positive")
         run_id = uuid4()
@@ -110,8 +123,22 @@ class DraftDecisionService:
         error_code: str | None = None
         error_type: str | None = None
         decision = FAIL_CLOSED_DECISION
+        effective_config = self._config
+        selection_mechanism = "fail_closed"
 
-        if _contains_prompt_injection(context):
+        if application_decision is not None:
+            _validate_business_safety(application_decision)
+            _validate_reply_action(application_decision)
+            decision = application_decision
+            effective_config = ProviderConfig(
+                provider="application",
+                model="published-fact-v1",
+                config_version="application-v1",
+                temperature=self._config.temperature,
+                max_output_tokens=self._config.max_output_tokens,
+            )
+            selection_mechanism = "published_catalog_guidance"
+        elif _contains_prompt_injection(context):
             error_code = "PROMPT_INJECTION_DETECTED"
             error_type = "PolicyViolation"
         else:
@@ -119,14 +146,17 @@ class DraftDecisionService:
                 prompt_version=str(prompt.version),
                 instructions=(
                     f"{prompt.instructions}\n\n{CONVERSATIONAL_INSTRUCTIONS}\n"
-                    "When approved_knowledge contains an answer, select exactly one matching passage_id "
-                    "in selected_source_ids. Select only supplied IDs. Do not guess channel or source. "
+                    "When approved_knowledge contains an answer, select exactly one "
+                    "matching passage_id in selected_source_ids. Select only supplied IDs. "
+                    "Do not guess channel or source. "
                     "The application renders factual answers from the chosen source. "
-                    "Use an empty list if no source answers the question or the channel is ambiguous."
+                    "Use an empty list if no source answers the question or the channel is "
+                    "ambiguous."
                 ),
                 sections=context_sections(context),
                 output_json_schema=ConversationalDecision.model_json_schema(),
                 config=self._config,
+                completion_validator=_reject_invalid_completion,
             )
             try:
                 completion = await self._provider.complete(request)
@@ -139,15 +169,15 @@ class DraftDecisionService:
             else:
                 try:
                     usage = completion.usage
-                    if (
-                        completion.provider != self._config.provider
-                        or completion.model != self._config.model
-                        or completion.config_version != self._config.config_version
-                    ):
-                        raise ValueError("provider completion metadata mismatch")
-                    candidate = ConversationalDecision.model_validate_json(completion.output_json)
-                    _validate_business_safety(candidate)
-                    decision = candidate
+                    effective_config = ProviderConfig(
+                        provider=completion.provider,
+                        model=completion.model,
+                        config_version=completion.config_version,
+                        temperature=self._config.temperature,
+                        max_output_tokens=self._config.max_output_tokens,
+                    )
+                    selection_mechanism = completion.mechanism
+                    decision = _validate_completion(completion)
                 except (ValidationError, ValueError) as exc:
                     error_code = _safe_error_code(exc)
                     error_type = type(exc).__name__[:80]
@@ -163,9 +193,9 @@ class DraftDecisionService:
             conversation_id=conversation_id,
             conversation_version=conversation_version,
             prompt_version_id=prompt.id,
-            provider=self._config.provider,
-            model=self._config.model,
-            config_version=self._config.config_version,
+            provider=effective_config.provider,
+            model=effective_config.model,
+            config_version=effective_config.config_version,
             latency_ms=max(0, round((self._timer() - started) * 1000)),
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
@@ -185,8 +215,8 @@ class DraftDecisionService:
             extra={
                 "fields": {
                     "decision_run_id": str(run_id),
-                    "provider": self._config.provider,
-                    "model": self._config.model,
+                    "provider": effective_config.provider,
+                    "model": effective_config.model,
                     "status": status.value,
                     "latency_ms": trace.latency_ms,
                     "error_code": error_code,
@@ -194,7 +224,14 @@ class DraftDecisionService:
                 }
             },
         )
-        return DraftOutcome(run_id=run_id, status=status, decision=decision)
+        return DraftOutcome(
+            run_id=run_id,
+            status=status,
+            decision=decision,
+            provider=effective_config.provider,
+            model=effective_config.model,
+            mechanism=selection_mechanism,
+        )
 
 
 def _context_hash(context: DecisionContext) -> str:
@@ -224,6 +261,37 @@ def _validate_business_safety(decision: ConversationalDecision) -> None:
         normalized = decision.customer_message.replace("‌", " ")
         if re.search(r"(پرداخت|رسید|واریز).{0,24}(تأیید|تا[یي]ید) شد", normalized):
             raise ValueError("receipt acknowledgment claimed validation")
+
+
+def _validate_completion(completion: ProviderCompletion) -> ConversationalDecision:
+    """Reject schema-valid but commercially unsafe model output before accepting it."""
+
+    candidate = ConversationalDecision.model_validate_json(completion.output_json)
+    _validate_business_safety(candidate)
+    _validate_reply_action(candidate)
+    return candidate
+
+
+def _reject_invalid_completion(completion: ProviderCompletion) -> None:
+    _validate_completion(completion)
+
+
+def _validate_reply_action(decision: ConversationalDecision) -> None:
+    """Reject decisions that cannot be safely delivered by this no-tool reply workflow."""
+
+    expected = {
+        DecisionIntent.GREETING: NextAction.ANSWER,
+        DecisionIntent.CLARIFICATION: NextAction.ANSWER,
+        DecisionIntent.ORDINARY_QUESTION: NextAction.ANSWER,
+        DecisionIntent.CAMPAIGN_REQUIREMENTS: NextAction.ASK_FOR_REQUIREMENTS,
+        DecisionIntent.PLAN_EXPLANATION: NextAction.ANSWER,
+        DecisionIntent.RECEIPT_ACKNOWLEDGMENT: NextAction.ACKNOWLEDGE_RECEIPT,
+        DecisionIntent.ORDER_STATUS: NextAction.ANSWER,
+    }.get(decision.intent)
+    if expected is not None and (
+        decision.next_action is not expected or decision.requested_tool is not None
+    ):
+        raise ValueError("decision action is not safe for autonomous reply")
 
 
 def _safe_error_code(exc: Exception) -> str:

@@ -59,11 +59,18 @@ class Settings(BaseSettings):
     telegram_polling_token_secret_ref: str = "env:TELEGRAM_BOT_TOKEN_SANDBOX"
     telegram_polling_webhook_secret_ref: str = "env:TELEGRAM_WEBHOOK_SECRET_SANDBOX"
     ai_provider: AiProvider = "disabled"
-    ai_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    ai_model: str = "google/gemma-4-31b-it:free"
+    ai_openrouter_models: str = (
+        "google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free"
+    )
+    ai_fallback_model: str = "qwen3.5:4b"
     ai_api_key_secret_ref: str = "env:OPENROUTER_API_KEY"
     ai_trust_env: bool = False
     ollama_base_url: str = "http://127.0.0.1:11434"
-    ai_http_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    # Free-tier OpenRouter models may queue before generating. Keep each attempt bounded while
+    # allowing enough time for a usable structured reply.
+    ai_http_timeout_seconds: float = Field(default=120.0, gt=0, le=180)
+    ai_openrouter_attempt_timeout_seconds: float = Field(default=90.0, gt=0, le=120)
     session_ttl_seconds: int = Field(default=43_200, ge=900, le=604_800)
     session_cookie_name: str = "ad_ops_session"
     csrf_cookie_name: str = "ad_ops_csrf"
@@ -122,6 +129,30 @@ class Settings(BaseSettings):
             raise ValueError("service base URLs must be absolute HTTP(S) URLs")
         return value.rstrip("/")
 
+    @field_validator("ai_model", "ai_fallback_model")
+    @classmethod
+    def validate_ai_model(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized or len(normalized) > 160:
+            raise ValueError("AI model must be between 1 and 160 characters")
+        return normalized
+
+    @field_validator("ai_openrouter_models")
+    @classmethod
+    def validate_openrouter_models(cls, value: str) -> str:
+        models = tuple(part.strip() for part in value.split(",") if part.strip())
+        if not models or len(models) > 10 or any(len(model) > 160 for model in models):
+            raise ValueError("ai_openrouter_models must contain 1 to 10 model IDs")
+        if len(set(models)) != len(models):
+            raise ValueError("ai_openrouter_models must not contain duplicate model IDs")
+        return ",".join(models)
+
+    @property
+    def openrouter_model_priority(self) -> tuple[str, ...]:
+        """Validated OpenRouter model IDs in strict first-to-last attempt order."""
+
+        return tuple(self.ai_openrouter_models.split(","))
+
     @field_validator("s3_bucket")
     @classmethod
     def validate_s3_bucket(cls, value: str) -> str:
@@ -161,6 +192,8 @@ class Settings(BaseSettings):
             raise ValueError("retry base cannot exceed retry cap")
         if self.publication_retry_base_seconds > self.publication_retry_cap_seconds:
             raise ValueError("publication retry base cannot exceed retry cap")
+        if self.ai_openrouter_attempt_timeout_seconds > self.ai_http_timeout_seconds:
+            raise ValueError("OpenRouter attempt timeout cannot exceed AI HTTP timeout")
         if self.environment != "production":
             return self
         if self.object_storage_backend != "s3":

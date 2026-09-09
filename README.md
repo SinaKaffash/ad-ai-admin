@@ -238,8 +238,9 @@ AD_OPS_TASK_BACKEND=local
 AD_OPS_OBJECT_STORAGE_BACKEND=local
 AD_OPS_LOCAL_STORAGE_PATH=.local/storage
 AD_OPS_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
-AD_OPS_AI_PROVIDER=ollama
-AD_OPS_AI_MODEL=qwen3.5:4b
+AD_OPS_AI_PROVIDER=openrouter
+AD_OPS_AI_OPENROUTER_MODELS=google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free
+AD_OPS_AI_FALLBACK_MODEL=qwen3.5:4b
 AD_OPS_OLLAMA_BASE_URL=http://127.0.0.1:11434
 AD_OPS_SESSION_COOKIE_SECURE=false
 AD_OPS_PRODUCTION_PUBLISHING_ENABLED=false
@@ -316,8 +317,12 @@ describes that account-side flow.
 ```
 
 Set `AD_OPS_TASK_BACKEND=local`, `AD_OPS_OBJECT_STORAGE_BACKEND=local`, and
-`AD_OPS_AI_PROVIDER=ollama` in `.env`; set `AD_OPS_AI_MODEL` to an installed model such as
-`qwen3.5:4b`. The startup script starts `ollama serve` when port 11434 is not already listening,
+`AD_OPS_AI_PROVIDER=openrouter` in `.env`. Set `OPENROUTER_API_KEY` locally, then edit the
+comma-separated `AD_OPS_AI_OPENROUTER_MODELS` ordered list: any valid OpenRouter model ID can
+be added, removed, or reordered, and its first entry is always tried first. Restart the local
+worker after changing the list. Install the
+`AD_OPS_AI_FALLBACK_MODEL` (default `qwen3.5:4b`) in Ollama. The application tries every
+OpenRouter model before the local fallback. The startup script starts `ollama serve` when port 11434 is not already listening,
 as well as the native worker, API, and dashboard.
 When `AD_OPS_TELEGRAM_POLLING_ACCOUNT_ID` is set, it also starts the local webhook and a
 development polling bridge for the four supported Telegram Business update types. This permits

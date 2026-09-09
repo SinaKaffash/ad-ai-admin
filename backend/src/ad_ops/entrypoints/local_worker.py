@@ -19,6 +19,7 @@ from ad_ops.infrastructure.publishing import (
     SandboxPublishingAdapter,
     UnavailableProductionPublishingAdapter,
 )
+from ad_ops.shared.errors import ApplicationError
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +37,12 @@ async def _run_safely(name: str, operation: Callable[[], Awaitable[object]]) -> 
                 extra={"fields": {"operation": name, "result_count": count}},
             )
     except Exception as exc:
+        fields = {"operation": name, "error_type": type(exc).__name__}
+        if isinstance(exc, ApplicationError):
+            fields["error_code"] = exc.code
         logger.exception(
             "local worker operation failed",
-            extra={"fields": {"operation": name, "error_type": type(exc).__name__}},
+            extra={"fields": fields},
         )
 
 

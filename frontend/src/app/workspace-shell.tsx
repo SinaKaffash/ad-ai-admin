@@ -11,6 +11,7 @@ export const navItems = [
   ["/channels", "کانال‌ها"],
   ["/plans", "طرح‌های تبلیغاتی"],
   ["/knowledge", "دانش تأییدشده"],
+  ["/catalog-import", "ورود کاتالوگ تلگرام"],
   ["/sales", "فروش"],
   ["/finance", "بررسی مالی"],
   ["/approvals", "تأیید کانال‌ها"],
@@ -81,4 +82,3 @@ export function useApi<T>(url: string) {
   useEffect(() => { void load(); }, [load]);
   return { data, loading, error, reload: load };
 }
-

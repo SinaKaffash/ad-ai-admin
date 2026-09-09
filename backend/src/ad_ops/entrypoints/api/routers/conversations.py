@@ -84,6 +84,8 @@ class AiDraftResponse(BaseModel):
     text: str
     state: str
     created_at: datetime
+    provider: str | None
+    model: str | None
 
 
 class ConversationDetailResponse(BaseModel):

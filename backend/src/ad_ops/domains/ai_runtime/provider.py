@@ -1,6 +1,6 @@
 """Vendor-neutral provider request/response contract and deterministic test provider."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Annotated, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -19,13 +19,16 @@ class ProviderConfig(BaseModel):
 
 
 class ProviderRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, strict=True, arbitrary_types_allowed=True
+    )
 
     prompt_version: str
     instructions: str
     sections: tuple[PromptSection, ...]
     output_json_schema: dict[str, JsonValue]
     config: ProviderConfig
+    completion_validator: Callable[["ProviderCompletion"], None] | None = None
 
 
 class TokenUsage(BaseModel):
@@ -42,6 +45,7 @@ class ProviderCompletion(BaseModel):
     provider: str
     model: str
     config_version: str
+    mechanism: Annotated[str, Field(min_length=1, max_length=80)] = "direct_provider"
     usage: TokenUsage
 
 

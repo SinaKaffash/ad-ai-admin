@@ -97,6 +97,14 @@ class ChannelRecord(Base):
     )
     account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     name: Mapped[str] = mapped_column(String(160), nullable=False)
+    catalog_source_id: Mapped[str | None] = mapped_column(String(64))
+    telegram_username: Mapped[str | None] = mapped_column(String(64))
+    public_url: Mapped[str | None] = mapped_column(String(200))
+    category: Mapped[str | None] = mapped_column(String(160))
+    subscribers: Mapped[int | None] = mapped_column(BigInteger)
+    average_views: Mapped[int | None] = mapped_column(BigInteger)
+    source_page: Mapped[int | None] = mapped_column(Integer)
+    catalog_imported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="ACTIVE")
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(
@@ -169,6 +177,27 @@ class PlanVersionRecord(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    source_regular_price_minor_units: Mapped[int | None] = mapped_column(BigInteger)
+    source_festival_price_minor_units: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class CatalogImportRecord(Base):
+    __tablename__ = "catalog_imports"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "account_id", "source_digest"),
+        ForeignKeyConstraint(
+            ["account_id", "organization_id"],
+            ["messaging_accounts.id", "messaging_accounts.organization_id"],
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    source_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    channel_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    plan_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class EligibilityRuleRecord(Base):

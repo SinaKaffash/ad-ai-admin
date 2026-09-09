@@ -564,9 +564,10 @@ class SqlAlchemyAutonomyUnitOfWork:
                 {
                     "kind": evidence.kind.value,
                     "source_tool": evidence.source_tool,
-                    "source_version": evidence.source_version,
+                    "source_version": source_version,
                 }
                 for evidence in candidate.evidence
+                for source_version in (evidence.source_versions or (evidence.source_version,))
             ],
             rollout_bucket=result.rollout_bucket,
             model_latency_ms=candidate.model_latency_ms,

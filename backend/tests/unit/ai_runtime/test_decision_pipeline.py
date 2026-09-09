@@ -198,6 +198,89 @@ async def test_malformed_output_and_provider_timeout_fail_closed_with_safe_trace
 
 
 @pytest.mark.asyncio
+async def test_invalid_reply_action_is_rejected_before_a_decision_is_accepted() -> None:
+    organization_id = uuid4()
+    context = make_context("سلام")
+    provider = DeterministicFakeProvider(
+        {
+            provider_key(context): json.dumps(
+                {
+                    "intent": "greeting",
+                    "confidence": 0.95,
+                    "extracted_requirements": {},
+                    "missing_fields": [],
+                    "next_action": "ask_for_requirements",
+                    "requested_tool": None,
+                    "requires_human": False,
+                    "risk_level": "low",
+                    "customer_message": "سلام، چطور می‌توانم کمک کنم؟",
+                },
+                ensure_ascii=False,
+            )
+        }
+    )
+    traces = TraceSink()
+    service = DraftDecisionService(
+        provider,
+        registry(organization_id),
+        traces,
+        ProviderConfig(provider="fake", model="v1", config_version="cfg"),
+    )
+
+    outcome = await service.decide(
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=1,
+        context=context,
+    )
+
+    assert outcome.status is DraftStatus.HUMAN_REVIEW_REQUIRED
+    assert traces.records[0].safe_error_code == "AI_OUTPUT_UNSAFE"
+
+
+@pytest.mark.asyncio
+async def test_application_owned_decision_skips_provider_and_retains_an_audit_trace() -> None:
+    organization_id = uuid4()
+    context = make_context("تعرفه تبلیغات چقدر است؟")
+    provider = DeterministicFakeProvider({}, failure=AssertionError("must not be called"))
+    traces = TraceSink()
+    decision = ConversationalDecision.model_validate_json(
+        json.dumps(
+            {
+                "intent": "ordinary_question",
+                "confidence": 1.0,
+                "extracted_requirements": {},
+                "missing_fields": [],
+                "next_action": "answer",
+                "requested_tool": None,
+                "requires_human": False,
+                "risk_level": "low",
+                "customer_message": "لطفاً هدف تبلیغ و نام کانال مدنظرتان را بفرمایید.",
+            },
+            ensure_ascii=False,
+        )
+    )
+    outcome = await DraftDecisionService(
+        provider,
+        registry(organization_id),
+        traces,
+        ProviderConfig(provider="fake", model="v1", config_version="cfg"),
+    ).decide(
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=1,
+        context=context,
+        application_decision=decision,
+    )
+
+    assert provider.requests == []
+    assert outcome.status is DraftStatus.READY_FOR_REVIEW
+    assert outcome.mechanism == "published_catalog_guidance"
+    assert traces.records[0].provider == "application"
+    assert traces.records[0].model == "published-fact-v1"
+
+
+@pytest.mark.asyncio
 async def test_provider_failure_and_unsafe_receipt_claim_fail_closed() -> None:
     organization_id = uuid4()
     context = make_context("رسید را فرستادم")

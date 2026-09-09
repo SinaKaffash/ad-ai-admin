@@ -24,7 +24,14 @@ type Message = {
   text: string | null;
   deleted_at: string | null;
 };
-type AiDraft = { id: string; text: string; state: string; created_at: string };
+type AiDraft = {
+  id: string;
+  text: string;
+  state: string;
+  created_at: string;
+  provider: string | null;
+  model: string | null;
+};
 
 const modes: Mode[] = ["AI_ACTIVE", "AI_DRAFT_ONLY", "HUMAN_ACTIVE", "PAUSED", "CLOSED"];
 
@@ -207,7 +214,7 @@ export default function Inbox() {
         {view === "empty" && <div className="state-panel success"><h3>You’re signed in</h3><p>There are no conversations assigned to you yet. New Telegram conversations will appear here after they are assigned to your account.</p><span className="connection-status">Inbox connected</span></div>}
         {view === "ready" && <div className="inbox-grid">
           <ul className="conversation-list" aria-label="Assigned conversations">{items.map((conversation) => <li key={conversation.id}><button className={selected === conversation.id ? "conversation active" : "conversation"} onClick={() => openConversation(conversation.id)}><span><strong>{conversation.customer?.display_name ?? "Telegram customer"}</strong>{conversation.unread && <i aria-label="Unread" />}</span><small>{conversation.mode.replaceAll("_", " ")}</small><p>{conversation.last_message_preview ?? "No message preview"}</p></button></li>)}</ul>
-          <section className="thread" aria-label="Conversation detail">{!active ? <div className="thread-empty">Select a conversation</div> : <><header><div><h3>{active.customer?.display_name ?? "Telegram customer"}</h3><p>Version {active.version} · {active.assignment?.display_name ?? "Unassigned"}</p></div></header><div className="mode-controls" aria-label="Conversation mode">{modes.map((mode) => <button key={mode} disabled={saving || active.mode === mode} onClick={() => setMode(active, mode)}>{mode.replaceAll("_", " ")}</button>)}</div><ol className="messages">{messages.map((message) => <li key={message.id} className={message.direction.toLowerCase()}><small>{message.direction} · revision {message.revision}</small><p>{message.deleted_at ? "Message deleted" : message.text ?? "Unsupported message"}</p></li>)}</ol>{aiDrafts.length > 0 && <section className="ai-drafts"><h4>AI drafts</h4>{aiDrafts.map((draft) => <article key={draft.id}><small>{draft.state.replaceAll("_", " ")}</small><p>{draft.text}</p><button disabled={saving} onClick={() => setReplyText(draft.text)}>Use draft</button></article>)}</section>}<form className="reply-composer" onSubmit={(event) => { event.preventDefault(); void sendReply(replyText); }}><textarea aria-label="Reply" value={replyText} onChange={(event) => setReplyText(event.target.value)} placeholder="Write or edit a reply" maxLength={4096} /><button type="submit" disabled={saving || !replyText.trim()}>Send to Telegram</button></form></>}</section>
+          <section className="thread" aria-label="Conversation detail">{!active ? <div className="thread-empty">Select a conversation</div> : <><header><div><h3>{active.customer?.display_name ?? "Telegram customer"}</h3><p>Version {active.version} · {active.assignment?.display_name ?? "Unassigned"}</p></div></header><div className="mode-controls" aria-label="Conversation mode">{modes.map((mode) => <button key={mode} disabled={saving || active.mode === mode} onClick={() => setMode(active, mode)}>{mode.replaceAll("_", " ")}</button>)}</div><ol className="messages">{messages.map((message) => <li key={message.id} className={message.direction.toLowerCase()}><small>{message.direction} · revision {message.revision}</small><p>{message.deleted_at ? "Message deleted" : message.text ?? "Unsupported message"}</p></li>)}</ol>{aiDrafts.length > 0 && <section className="ai-drafts"><h4>AI response log</h4>{aiDrafts.map((draft) => <article key={draft.id}><small>{draft.state.replaceAll("_", " ")} · {draft.provider === "application" ? "Published catalog (no LLM)" : draft.provider && draft.model ? `LLM: ${draft.provider} / ${draft.model}` : "LLM trace unavailable"}</small><p>{draft.text}</p>{["DRAFT_ONLY", "HUMAN_REVIEW"].includes(draft.state) && <button disabled={saving} onClick={() => setReplyText(draft.text)}>Use draft</button>}</article>)}</section>}<form className="reply-composer" onSubmit={(event) => { event.preventDefault(); void sendReply(replyText); }}><textarea aria-label="Reply" value={replyText} onChange={(event) => setReplyText(event.target.value)} placeholder="Write or edit a reply" maxLength={4096} /><button type="submit" disabled={saving || !replyText.trim()}>Send to Telegram</button></form></>}</section>
         </div>}
       </section>}
     </main>
