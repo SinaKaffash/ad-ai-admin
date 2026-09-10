@@ -126,6 +126,7 @@ _FORBIDDEN_VALUE_PATTERNS = (
     re.compile(r"(?i)\b(password|api[_ -]?key|secret)\s*[:=]\s*\S{6,}"),
     re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)"),
 )
+_TRUSTED_KNOWLEDGE_IDENTIFIER_KEYS = frozenset({"passage_id", "policy_version"})
 
 
 def _reject_sensitive_material(value: JsonValue) -> None:
@@ -140,6 +141,13 @@ def _reject_sensitive_material(value: JsonValue) -> None:
                 and any(part in item.lower() for part in _FORBIDDEN_KEY_PARTS)
             ):
                 raise ValueError(f"sensitive context field is forbidden: {item}")
+            # Knowledge identifiers are application-issued, schema-bounded
+            # references (for example, plan:<UUID>), not customer content. A
+            # UUID can contain a 13–19 digit/hyphen run that resembles a card
+            # number to the conservative value detector. Scan the associated
+            # passage content normally, but do not reject this trusted metadata.
+            if key in _TRUSTED_KNOWLEDGE_IDENTIFIER_KEYS:
+                continue
             _reject_sensitive_material(item)
     elif isinstance(value, list):
         for item in value:

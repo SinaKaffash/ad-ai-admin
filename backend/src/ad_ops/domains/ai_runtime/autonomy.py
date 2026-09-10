@@ -63,8 +63,8 @@ class ToolEvidence(BaseModel):
     kind: EvidenceKind
     source_tool: str = Field(min_length=1, max_length=80)
     source_version: str = Field(min_length=1, max_length=120)
-    source_versions: tuple[str, ...] = Field(default=(), max_length=8)
-    customer_safe_text: str = Field(min_length=1, max_length=4000)
+    source_versions: tuple[str, ...] = Field(default=(), max_length=128)
+    customer_safe_text: str = Field(min_length=1, max_length=4096)
 
 
 class AutonomyCandidate(BaseModel):

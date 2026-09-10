@@ -418,6 +418,34 @@ class SqlAlchemyDraftInputRepository:
                 )
             ).all()
             chronological = tuple((row.direction, row.text) for row in reversed(rows) if row.text)
+            # Keep a bounded, customer-only catalog memory independently from
+            # the small mixed chat window sent to the provider. This lets a
+            # later "چقدر ممبر دارد؟" remain anchored to the last explicit
+            # channel even after routine turns push it out of provider context.
+            inbound_rows = (
+                await session.execute(
+                    select(MessageRevisionRecord.text)
+                    .join(
+                        MessageRecord,
+                        (MessageRevisionRecord.message_id == MessageRecord.id)
+                        & (
+                            MessageRevisionRecord.revision_number
+                            == MessageRecord.current_revision
+                        ),
+                    )
+                    .where(
+                        MessageRecord.conversation_id == conversation.id,
+                        MessageRecord.direction == "INBOUND",
+                        MessageRecord.deleted_at.is_(None),
+                        MessageRevisionRecord.text.is_not(None),
+                    )
+                    .order_by(MessageRecord.created_at.desc())
+                    .limit(100)
+                )
+            ).all()
+            customer_channel_history = tuple(
+                row.text for row in reversed(inbound_rows) if row.text
+            )
             source_text = await session.scalar(
                 select(MessageRevisionRecord.text).where(
                     MessageRevisionRecord.message_id == response.source_message_id,
@@ -436,6 +464,7 @@ class SqlAlchemyDraftInputRepository:
                 account_id=account.id,
                 recent_messages=chronological,
                 customer_message=source_text,
+                customer_channel_history=customer_channel_history,
             )
 
 

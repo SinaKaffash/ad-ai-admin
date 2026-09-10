@@ -40,6 +40,10 @@ async def _run_safely(name: str, operation: Callable[[], Awaitable[object]]) -> 
         fields = {"operation": name, "error_type": type(exc).__name__}
         if isinstance(exc, ApplicationError):
             fields["error_code"] = exc.code
+        if isinstance(exc, ValueError):
+            # Preserve actionable validation shape without logging the rejected
+            # payload, which can contain customer or receipt information.
+            fields["validation_message"] = str(exc)[:160]
         logger.exception(
             "local worker operation failed",
             extra={"fields": fields},

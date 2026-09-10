@@ -51,7 +51,9 @@ class RiskLevel(StrEnum):
     HIGH = "high"
 
 
-NonEmptyText = Annotated[str, Field(min_length=1, max_length=4000)]
+# Telegram's sendMessage limit is 4096 characters. Application-authored
+# catalogue replies are validated against the same boundary.
+NonEmptyText = Annotated[str, Field(min_length=1, max_length=4096)]
 _SENSITIVE_RESPONSE_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z ]+PRIVATE KEY-----"),
     re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]{12,}"),

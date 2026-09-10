@@ -60,6 +60,21 @@ def make_context(message: str) -> DecisionContext:
     )
 
 
+def test_trusted_knowledge_uuid_metadata_does_not_trigger_card_data_detection() -> None:
+    values = make_context("تعرفه را بفرمایید").model_dump(mode="python")
+    values["approved_knowledge"] = (
+        KnowledgePassage(
+            passage_id="plan:a4602062-6877-4415-a5ff-45331e245bf6",
+            policy_version="plan:a4602062-6877-4415-a5ff-45331e245bf6",
+            content="قیمت جایگاه ویژه ۷,۴۵۰,۰۰۰ تومان است.",
+        ),
+    )
+
+    context = DecisionContext.model_validate(values)
+
+    assert context.approved_knowledge[0].passage_id.startswith("plan:")
+
+
 def registry(organization_id: UUID) -> ImmutablePromptRegistry:
     prompt = PromptVersion(
         id=uuid4(),

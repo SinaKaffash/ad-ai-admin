@@ -40,6 +40,10 @@ class DraftInput:
     recent_messages: tuple[tuple[str, str], ...]
     customer_message: str
     account_id: UUID | None = None
+    # This is deliberately separate from the short provider conversation window.
+    # It contains only customer-authored messages and is used only to resolve a
+    # clearly referential catalog question to its most recently named channel.
+    customer_channel_history: tuple[str, ...] = ()
 
 
 class DraftInputRepository(Protocol):
@@ -68,10 +72,24 @@ class DraftGenerationService:
                 continue
             facts: tuple[PublishedFact, ...] = ()
             if self._knowledge is not None and draft_input.account_id is not None:
+                # A tariff request often follows the customer's earlier naming of a
+                # channel ("قیمتش را بفرمایید").  Catalog matching must use the
+                # customer-owned conversational context, never assistant text, so
+                # that a prior generic reply cannot influence live catalog facts.
+                catalog_query = "\n".join(draft_input.customer_channel_history)
+                if not catalog_query:
+                    catalog_query = "\n".join(
+                        text
+                        for direction, text in draft_input.recent_messages
+                        if direction == "INBOUND"
+                    )
+                if not catalog_query:
+                    catalog_query = draft_input.customer_message
                 facts = await self._knowledge.retrieve(
                     draft_input.organization_id,
                     draft_input.account_id,
                     draft_input.customer_message,
+                    channel_context=catalog_query,
                 )
                 logger.info(
                     "Published catalog facts retrieved",
@@ -83,6 +101,21 @@ class DraftGenerationService:
                         }
                     },
                 )
+            deterministic_catalog_fact = next(
+                (
+                    fact
+                    for fact in facts
+                    if fact.kind
+                    in {"catalog_clarification", "catalog_summary", "catalog_channel_summary"}
+                ),
+                None,
+            )
+            # The application renders deterministic catalog facts itself. Keep
+            # that context compact and avoid exposing redundant per-plan passage
+            # identifiers to a provider that will not be consulted for this turn.
+            facts_for_context = (
+                (deterministic_catalog_fact,) if deterministic_catalog_fact is not None else facts
+            )
             context = DecisionContext(
                 system_policy=(
                     "Only draft safe Telegram advertising-sales replies. Never invent prices, "
@@ -97,7 +130,7 @@ class DraftGenerationService:
                     WorkflowFact(name="conversation_mode", value=draft_input.conversation_mode),
                 ),
                 live_tool_facts=(),
-                approved_knowledge=tuple(f.passage() for f in facts),
+                approved_knowledge=tuple(f.passage() for f in facts_for_context),
                 recent_messages=tuple(
                     ContextMessage(
                         role=(
@@ -114,18 +147,10 @@ class DraftGenerationService:
                     ContextMessage(role=MessageRole.CUSTOMER, text=draft_input.customer_message),
                 ),
             )
-            deterministic_catalog_fact = next(
-                (
-                    fact
-                    for fact in facts
-                    if fact.kind in {"catalog_clarification", "catalog_summary"}
-                ),
-                None,
-            )
             if deterministic_catalog_fact is not None:
-                # A catalog clarification or a named-channel tariff is built from
-                # application-owned published facts. Do not let an optional model
-                # delay, omit, or replace it with a generic conversational reply.
+                # A catalog clarification, tariff, or channel-profile answer is
+                # built from application-owned published facts. Do not let an
+                # optional model delay, omit, or replace it with a generic reply.
                 decision, evidence = bind_published_answer(FAIL_CLOSED_DECISION, facts)
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,

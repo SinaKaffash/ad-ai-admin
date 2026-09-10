@@ -39,6 +39,13 @@ only in `live_tool_facts`; callers must obtain them from authoritative tenant-sc
 tools, never embeddings or model memory. Context assembly from production repositories remains a
 separate integration boundary and must preserve tenant scope.
 
+For catalog questions, the runtime also retains a bounded (100-message), customer-authored channel
+reference history outside provider context. A referential question such as «چقدر ممبر دارد؟» is
+resolved only to the latest unambiguous channel name in that history, then the reply is rendered
+directly from the account-scoped imported catalog. If no channel can be resolved, the assistant
+asks for its name rather than guessing. Subscriber counts, views, links, topics, and tariffs never
+come from model memory.
+
 ## Prompts and traces
 
 Prompt content is versioned per organization. Activations are append-only events; a rollback is a

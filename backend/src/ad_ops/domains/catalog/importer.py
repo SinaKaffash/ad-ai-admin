@@ -234,6 +234,7 @@ class CatalogImportService:
             channel_map: dict[str, ChannelRecord] = {}
             for item in parsed.channels:
                 channel = existing.get(item.source_id)
+                is_new = channel is None
                 if channel is None:
                     channel = ChannelRecord(
                         organization_id=principal.organization_id,
@@ -254,7 +255,11 @@ class CatalogImportService:
                     channel.source_page,
                     channel.catalog_imported_at,
                 ) = item.subscribers, item.average_views, item.source_page, now
-                channel.revision += 1 if channel.id else 0
+                # SQLAlchemy applies the column default on INSERT. A new object
+                # has no Python-side revision yet, so only persisted channels
+                # receive an explicit revision increment on re-import.
+                if not is_new:
+                    channel.revision += 1
                 await repo.session.flush()
                 channel_map[item.source_id] = channel
             for item in parsed.plans:
