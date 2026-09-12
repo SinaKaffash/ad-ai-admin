@@ -1,10 +1,14 @@
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 from ad_ops.domains.ai_runtime.decision import FAIL_CLOSED_DECISION
 from ad_ops.domains.ai_runtime.knowledge import (
     PublishedFact,
+    _has_availability_request,
+    _requested_day,
     bind_published_answer,
+    catalog_channel_enquiry_fact,
     catalog_channel_profile_clarification_fact,
     catalog_channel_summary_fact,
     catalog_plan_summaries_fact,
@@ -34,6 +38,31 @@ def test_generic_tariff_guidance_is_deterministic_when_model_cannot_select_a_fac
     assert not decision.requires_human
     assert decision.risk_level.value == "low"
     assert evidence[0].customer_safe_text == fact.text
+
+
+def test_live_slot_and_order_facts_are_rendered_without_model_authorship() -> None:
+    slot = PublishedFact(
+        "slots:channel:2026-09-12:one",
+        uuid4(),
+        "ظرفیت روز",
+        "برای خبرفوری در این بازه، ساعت‌های 18:00 قابل انتخاب است. کدام ساعت برای شما مناسب‌تر است؟",
+        "slot_availability",
+    )
+    order = PublishedFact(
+        "order:one:v2",
+        None,
+        "وضعیت سفارش",
+        "وضعیت سفارش شما: رسید دریافت شده و برای بررسی مالی ثبت است.",
+        "order_status",
+    )
+
+    slot_decision, slot_evidence = bind_published_answer(FAIL_CLOSED_DECISION, (slot,))
+    order_decision, order_evidence = bind_published_answer(FAIL_CLOSED_DECISION, (order,))
+
+    assert slot_decision.intent.value == "slot_availability"
+    assert slot_evidence[0].kind.value == "slot_availability"
+    assert order_decision.intent.value == "order_status"
+    assert order_evidence[0].kind.value == "order_status"
 
 
 def test_generic_tariff_requests_campaign_goal_without_catalog_inventory() -> None:
@@ -153,6 +182,40 @@ def test_named_channel_tariff_guidance_does_not_ask_for_the_channel_again() -> N
     assert "نام کانال" not in fact.text
 
 
+def test_named_advertising_enquiry_is_warm_and_asks_only_for_timing() -> None:
+    channel = ChannelRecord(
+        id=uuid4(),
+        organization_id=uuid4(),
+        account_id=uuid4(),
+        name="خبرفردا",
+    )
+
+    fact = catalog_channel_enquiry_fact((channel,))
+    decision, evidence = bind_published_answer(FAIL_CLOSED_DECISION, (fact,))
+
+    assert decision.customer_message == (
+        "حتماً. برای تبلیغ در کانال «خبرفردا»، لطفاً تاریخ و ساعت مدنظرتون رو بفرمایید "
+        "تا ظرفیت همان بازه رو بررسی کنم."
+    )
+    assert "ممنونم" not in decision.customer_message
+    assert "نام کانال" not in decision.customer_message
+    assert evidence[0].source_versions == (f"channel:{channel.id}",)
+
+
+def test_channel_name_containing_farda_never_triggers_tomorrow_availability() -> None:
+    message = "من میخواستم در کانال خبرفردا تبلیغ کنم"
+
+    assert not _has_availability_request(message)
+    assert _requested_day(message, datetime(2026, 9, 12, tzinfo=UTC)) is None
+
+
+def test_explicit_tomorrow_request_is_still_recognized() -> None:
+    message = "برای خبرفردا فردا ساعت ۱۸ ظرفیت دارید؟"
+
+    assert _has_availability_request(message)
+    assert _requested_day(message, datetime(2026, 9, 12, tzinfo=UTC)) is not None
+
+
 def test_named_channel_tariff_summary_is_deterministic_and_is_eligible_plan_evidence() -> None:
     channel_id = uuid4()
     fact = catalog_plan_summary_fact(
@@ -169,6 +232,8 @@ def test_named_channel_tariff_summary_is_deterministic_and_is_eligible_plan_evid
     assert decision.intent.value == "plan_explanation"
     assert decision.customer_message == fact.text
     assert "پست ویژه" in decision.customer_message
+    assert "زمان مدنظرتون" in decision.customer_message
+    assert "ممنونم" not in decision.customer_message
     assert evidence[0].kind.value == "eligible_plans"
     assert evidence[0].source_versions == (
         "plan:11111111-1111-1111-1111-111111111111",

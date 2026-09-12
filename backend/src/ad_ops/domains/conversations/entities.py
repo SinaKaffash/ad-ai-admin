@@ -161,6 +161,8 @@ class AiDraftView:
     created_at: datetime
     provider: str | None
     model: str | None
+    response_category: str | None
+    safe_error_code: str | None
 
 
 @dataclass(frozen=True, slots=True)

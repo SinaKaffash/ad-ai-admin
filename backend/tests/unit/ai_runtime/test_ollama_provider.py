@@ -16,10 +16,10 @@ async def test_ollama_client_honors_explicit_proxy_configuration(trust_env: bool
         client = AsyncMock()
         constructor.return_value.__aenter__.return_value = client
         provider = OllamaProvider(timeout_seconds=120, trust_env=trust_env)
-        await provider._post({"model": "qwen3.5:4b"})
+        await provider._post({"model": "qwen3.5:9b"})
     constructor.assert_called_once_with(timeout=120, trust_env=trust_env)
     client.post.assert_awaited_once_with(
-        "http://127.0.0.1:11434/api/chat", json={"model": "qwen3.5:4b"}
+        "http://127.0.0.1:11434/api/chat", json={"model": "qwen3.5:9b"}
     )
 
 
@@ -62,7 +62,7 @@ async def test_ollama_provider_requests_schema_constrained_non_thinking_json() -
                     "required": ["intent"],
                 },
                 config=ProviderConfig(
-                    provider="ollama", model="qwen3.5:4b", config_version="ollama-v1"
+                    provider="ollama", model="qwen3.5:9b", config_version="ollama-v1"
                 ),
             )
         )

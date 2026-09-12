@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ad_ops.domains.publishing.persistence import SqlAlchemyPublishingUnitOfWorkFactory
@@ -38,6 +39,13 @@ async def _run_safely(name: str, operation: Callable[[], Awaitable[object]]) -> 
             )
     except Exception as exc:
         fields = {"operation": name, "error_type": type(exc).__name__}
+        if isinstance(exc, ProgrammingError):
+            sqlstate = getattr(exc.orig, "sqlstate", None)
+            if sqlstate:
+                fields["database_error_code"] = sqlstate
+            if sqlstate in {"42703", "42P01"}:
+                fields["error_code"] = "DATABASE_SCHEMA_OUTDATED"
+                fields["resolution"] = "Run Alembic migrations before restarting the worker."
         if isinstance(exc, ApplicationError):
             fields["error_code"] = exc.code
         if isinstance(exc, ValueError):

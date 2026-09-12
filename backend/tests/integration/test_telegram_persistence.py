@@ -367,7 +367,7 @@ async def test_ingestion_to_generated_reply_obeys_mode_and_sends_once(
             }
         ),
         provider="ollama",
-        model="qwen3.5:4b",
+        model="qwen3.5:9b",
         config_version="test",
         usage=TokenUsage(input_tokens=10, output_tokens=10),
     )
@@ -378,7 +378,7 @@ async def test_ingestion_to_generated_reply_obeys_mode_and_sends_once(
             provider,
             SqlAlchemyPromptRegistry(sessions),
             SqlAlchemyDecisionTraceStore(sessions),
-            ProviderConfig(provider="ollama", model="qwen3.5:4b", config_version="test"),
+            ProviderConfig(provider="ollama", model="qwen3.5:9b", config_version="test"),
         ),
         AutonomousMessagingService(lambda: SqlAlchemyAutonomyUnitOfWork(sessions)),
     )

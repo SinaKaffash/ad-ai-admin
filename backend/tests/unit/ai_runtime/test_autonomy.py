@@ -57,6 +57,7 @@ def evidence(kind: EvidenceKind, text: str) -> ToolEvidence:
     source = {
         EvidenceKind.APPROVED_FAQ: "lookup_approved_knowledge",
         EvidenceKind.ELIGIBLE_PLANS: "get_eligible_plans",
+        EvidenceKind.SLOT_AVAILABILITY: "get_slot_availability",
         EvidenceKind.RECEIPT_RECEIVED: "attach_receipt",
         EvidenceKind.ORDER_STATUS: "lookup_status",
     }[kind]
@@ -127,6 +128,18 @@ def context(**overrides: object) -> AutonomyReviewContext:
         (
             decision(DecisionIntent.PLAN_EXPLANATION, "پلن پایه شامل یک نوبت نمایش است."),
             (evidence(EvidenceKind.ELIGIBLE_PLANS, "پلن پایه شامل یک نوبت نمایش است."),),
+        ),
+        (
+            decision(
+                DecisionIntent.SLOT_AVAILABILITY,
+                "برای امشب، ساعت ۱۸:۰۰ قابل انتخاب است. کدام ساعت برای شما مناسب‌تر است؟",
+            ),
+            (
+                evidence(
+                    EvidenceKind.SLOT_AVAILABILITY,
+                    "برای امشب، ساعت ۱۸:۰۰ قابل انتخاب است. کدام ساعت برای شما مناسب‌تر است؟",
+                ),
+            ),
         ),
         (
             decision(

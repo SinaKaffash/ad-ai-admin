@@ -12,15 +12,35 @@ from ad_ops.domains.ai_runtime.context import (
     MessageRole,
     WorkflowFact,
 )
-from ad_ops.domains.ai_runtime.decision import FAIL_CLOSED_DECISION
-from ad_ops.domains.ai_runtime.drafting import DraftDecisionService
+from ad_ops.domains.ai_runtime.decision import (
+    FAIL_CLOSED_DECISION,
+)
+from ad_ops.domains.ai_runtime.drafting import DraftDecisionService, ResponseCategory
 from ad_ops.domains.ai_runtime.knowledge import (
     PublishedFact,
     PublishedKnowledgeReader,
     bind_published_answer,
 )
+from ad_ops.domains.ai_runtime.orchestration import LeadAction, LeadOrchestrator
+from ad_ops.domains.ai_runtime.ports import PromptRegistry
+from ad_ops.domains.ai_runtime.provider import AIProvider, ProviderConfig
 
 logger = logging.getLogger(__name__)
+
+
+# These facts are rendered from current tenant-scoped database records, with
+# their exact source versions carried through the autonomy and dispatch gates.
+# Do not send them through a generative model: a model can be slow, omit one of
+# several requested channels, or replace a factual answer with a generic reply.
+_DATABASE_RENDERED_FACT_KINDS = frozenset(
+    {
+        "catalog_clarification",
+        "catalog_summary",
+        "catalog_channel_summary",
+        "slot_availability",
+        "order_status",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,11 +78,19 @@ class DraftGenerationService:
         decisions: DraftDecisionService,
         autonomy: AutonomousMessagingService,
         knowledge: PublishedKnowledgeReader | None = None,
+        lead: LeadOrchestrator | None = None,
+        routing_provider: AIProvider | None = None,
+        routing_prompts: PromptRegistry | None = None,
+        routing_config: ProviderConfig | None = None,
     ) -> None:
         self._repository = repository
         self._decisions = decisions
         self._autonomy = autonomy
         self._knowledge = knowledge
+        self._lead = lead or LeadOrchestrator()
+        self._routing_provider = routing_provider
+        self._routing_prompts = routing_prompts
+        self._routing_config = routing_config
 
     async def generate_awaiting(self, *, limit: int = 50) -> tuple[UUID, ...]:
         generated: list[UUID] = []
@@ -90,6 +118,7 @@ class DraftGenerationService:
                     draft_input.account_id,
                     draft_input.customer_message,
                     channel_context=catalog_query,
+                    conversation_id=draft_input.conversation_id,
                 )
                 logger.info(
                     "Published catalog facts retrieved",
@@ -101,20 +130,27 @@ class DraftGenerationService:
                         }
                     },
                 )
-            deterministic_catalog_fact = next(
+            plan = self._lead.plan(draft_input.customer_message, facts)
+            plan = await self._lead.refine_ambiguous(
+                plan,
+                organization_id=draft_input.organization_id,
+                message=draft_input.customer_message,
+                provider=self._routing_provider,
+                prompts=self._routing_prompts,
+                config=self._routing_config,
+            )
+            # The lead deliberately bounds factual context; the writer receives
+            # only facts selected by the tenant-scoped database reader.
+            facts_for_context = tuple(
+                fact for fact in facts if fact.id in plan.approved_fact_ids
+            )
+            database_fact = next(
                 (
                     fact
-                    for fact in facts
-                    if fact.kind
-                    in {"catalog_clarification", "catalog_summary", "catalog_channel_summary"}
+                    for fact in facts_for_context
+                    if fact.kind in _DATABASE_RENDERED_FACT_KINDS
                 ),
                 None,
-            )
-            # The application renders deterministic catalog facts itself. Keep
-            # that context compact and avoid exposing redundant per-plan passage
-            # identifiers to a provider that will not be consulted for this turn.
-            facts_for_context = (
-                (deterministic_catalog_fact,) if deterministic_catalog_fact is not None else facts
             )
             context = DecisionContext(
                 system_policy=(
@@ -128,6 +164,9 @@ class DraftGenerationService:
                 ),
                 workflow_state=(
                     WorkflowFact(name="conversation_mode", value=draft_input.conversation_mode),
+                    WorkflowFact(name="lead_action", value=plan.action.value),
+                    WorkflowFact(name="lead_requires_human", value=plan.requires_human),
+                    WorkflowFact(name="lead_reason", value=plan.reason),
                 ),
                 live_tool_facts=(),
                 approved_knowledge=tuple(f.passage() for f in facts_for_context),
@@ -147,17 +186,21 @@ class DraftGenerationService:
                     ContextMessage(role=MessageRole.CUSTOMER, text=draft_input.customer_message),
                 ),
             )
-            if deterministic_catalog_fact is not None:
-                # A catalog clarification, tariff, or channel-profile answer is
-                # built from application-owned published facts. Do not let an
-                # optional model delay, omit, or replace it with a generic reply.
-                decision, evidence = bind_published_answer(FAIL_CLOSED_DECISION, facts)
+            application_decision = None
+            if database_fact is not None:
+                application_decision, _ = bind_published_answer(
+                    FAIL_CLOSED_DECISION, (database_fact,)
+                )
+            if application_decision is not None:
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,
                     conversation_id=draft_input.conversation_id,
                     conversation_version=draft_input.conversation_version,
                     context=context,
-                    application_decision=decision,
+                    application_decision=application_decision,
+                    response_category=ResponseCategory.PUBLISHED_ANSWER,
+                    orchestration_plan=plan.model_dump(mode="json"),
+                    allow_safe_fallback=False,
                 )
             else:
                 outcome = await self._decisions.decide(
@@ -165,8 +208,19 @@ class DraftGenerationService:
                     conversation_id=draft_input.conversation_id,
                     conversation_version=draft_input.conversation_version,
                     context=context,
+                    orchestration_plan=plan.model_dump(mode="json"),
+                    allow_safe_fallback=(
+                        plan.action is LeadAction.WRITE_REPLY
+                        and not plan.requires_human
+                        and plan.turn_kind.value == "conversational"
+                    ),
                 )
-                decision, evidence = bind_published_answer(outcome.decision, facts)
+            decision, evidence = bind_published_answer(
+                outcome.decision, facts_for_context, allow_application_render=False
+            )
+            if plan.action is LeadAction.ESCALATE:
+                decision = FAIL_CLOSED_DECISION
+                evidence = ()
             review = await self._autonomy.review(
                 AutonomyCandidate(
                     response_id=draft_input.response_id,

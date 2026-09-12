@@ -152,6 +152,10 @@ class DecisionTraceRecord(Base):
     decision_json: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
     safe_error_code: Mapped[str | None] = mapped_column(String(80))
     safe_error_type: Mapped[str | None] = mapped_column(String(80))
+    response_category: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="model_reply"
+    )
+    orchestration_plan: Mapped[dict[str, object] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -295,6 +299,7 @@ class SqlAlchemyPromptRegistry:
         self._sessions = session_factory
 
     async def active(self, organization_id: uuid.UUID, prompt_key: str) -> PromptVersion:
+        keys = _prompt_lookup_keys(prompt_key)
         async with self._sessions() as session:
             statement = (
                 select(PromptVersionRecord)
@@ -304,10 +309,14 @@ class SqlAlchemyPromptRegistry:
                 )
                 .where(
                     PromptVersionRecord.organization_id == organization_id,
-                    PromptVersionRecord.prompt_key == prompt_key,
+                    PromptVersionRecord.prompt_key.in_(keys),
                     PromptActivationRecord.organization_id == organization_id,
                 )
                 .order_by(
+                    # The role-specific prompt is always preferred. The legacy
+                    # key makes an in-place deployment safe for organizations
+                    # seeded before the LLM-first split.
+                    PromptVersionRecord.prompt_key != prompt_key,
                     desc(PromptActivationRecord.activated_at), desc(PromptActivationRecord.id)
                 )
                 .limit(1)
@@ -323,6 +332,13 @@ class SqlAlchemyPromptRegistry:
             instructions=record.instructions,
             created_at=record.created_at,
         )
+
+
+def _prompt_lookup_keys(prompt_key: str) -> tuple[str, ...]:
+    """Allow existing tenants to migrate from the former unified prompt safely."""
+    if prompt_key in {"conversation.customer_reply", "conversation.orchestration"}:
+        return (prompt_key, "conversation.decision")
+    return (prompt_key,)
 
 
 class SqlAlchemyDecisionTraceStore:
@@ -351,6 +367,8 @@ class SqlAlchemyDecisionTraceStore:
                     decision_json=trace.decision.model_dump(mode="json"),
                     safe_error_code=trace.safe_error_code,
                     safe_error_type=trace.safe_error_type,
+                    response_category=trace.response_category.value,
+                    orchestration_plan=trace.orchestration_plan,
                     created_at=trace.created_at,
                 )
             )

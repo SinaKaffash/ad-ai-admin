@@ -63,7 +63,18 @@ class Settings(BaseSettings):
     ai_openrouter_models: str = (
         "google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free"
     )
-    ai_fallback_model: str = "qwen3.5:4b"
+    ai_fallback_model: str = "qwen3.5:9b"
+    # The lead uses this economical tier only for ambiguous routing.  The
+    # customer tier is used for every outbound AI message.
+    ai_routing_model: str = "qwen3.5:9b"
+    ai_customer_model: str | None = None
+    # Optional role-specific OpenRouter priorities. When omitted, both roles
+    # use ai_openrouter_models. These are intentionally separate from the
+    # Ollama model tags above: an Ollama tag must never be sent to OpenRouter.
+    ai_routing_openrouter_models: str | None = None
+    ai_customer_openrouter_models: str | None = None
+    ai_routing_max_output_tokens: int = Field(default=192, ge=64, le=1024)
+    ai_customer_max_output_tokens: int = Field(default=640, ge=128, le=2048)
     ai_api_key_secret_ref: str = "env:OPENROUTER_API_KEY"
     ai_trust_env: bool = False
     ollama_base_url: str = "http://127.0.0.1:11434"
@@ -129,7 +140,7 @@ class Settings(BaseSettings):
             raise ValueError("service base URLs must be absolute HTTP(S) URLs")
         return value.rstrip("/")
 
-    @field_validator("ai_model", "ai_fallback_model")
+    @field_validator("ai_model", "ai_fallback_model", "ai_routing_model")
     @classmethod
     def validate_ai_model(cls, value: str) -> str:
         normalized = value.strip()
@@ -140,6 +151,17 @@ class Settings(BaseSettings):
     @field_validator("ai_openrouter_models")
     @classmethod
     def validate_openrouter_models(cls, value: str) -> str:
+        return cls._normalize_openrouter_models(value)
+
+    @field_validator("ai_routing_openrouter_models", "ai_customer_openrouter_models")
+    @classmethod
+    def validate_optional_openrouter_models(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return cls._normalize_openrouter_models(value)
+
+    @staticmethod
+    def _normalize_openrouter_models(value: str) -> str:
         models = tuple(part.strip() for part in value.split(",") if part.strip())
         if not models or len(models) > 10 or any(len(model) > 160 for model in models):
             raise ValueError("ai_openrouter_models must contain 1 to 10 model IDs")
@@ -152,6 +174,21 @@ class Settings(BaseSettings):
         """Validated OpenRouter model IDs in strict first-to-last attempt order."""
 
         return tuple(self.ai_openrouter_models.split(","))
+
+    @property
+    def routing_openrouter_model_priority(self) -> tuple[str, ...]:
+        return self._role_openrouter_models(self.ai_routing_openrouter_models)
+
+    @property
+    def customer_openrouter_model_priority(self) -> tuple[str, ...]:
+        return self._role_openrouter_models(self.ai_customer_openrouter_models)
+
+    def _role_openrouter_models(self, configured: str | None) -> tuple[str, ...]:
+        return tuple((configured or self.ai_openrouter_models).split(","))
+
+    @property
+    def customer_model(self) -> str:
+        return self.ai_customer_model or self.ai_model
 
     @field_validator("s3_bucket")
     @classmethod

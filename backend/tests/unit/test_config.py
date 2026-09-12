@@ -42,7 +42,7 @@ def test_local_task_backend_and_ollama_are_accepted() -> None:
         valid_settings(
             task_backend="local",
             ai_provider="ollama",
-            ai_model="qwen3.5:4b",
+            ai_model="qwen3.5:9b",
             ollama_base_url="http://127.0.0.1:11434/",
         )
     )
@@ -56,13 +56,45 @@ def test_openrouter_model_priority_and_local_fallback_are_configurable() -> None
         valid_settings(
             ai_provider="openrouter",
             ai_openrouter_models="first/model, second/model ",
-            ai_fallback_model="qwen3.5:4b",
+            ai_fallback_model="qwen3.5:9b",
         )
     )
 
     assert settings.ai_openrouter_models == "first/model,second/model"
     assert settings.openrouter_model_priority == ("first/model", "second/model")
-    assert settings.ai_fallback_model == "qwen3.5:4b"
+    assert settings.ai_fallback_model == "qwen3.5:9b"
+
+
+def test_role_specific_openrouter_priorities_fall_back_to_the_shared_list() -> None:
+    settings = Settings.model_validate(
+        valid_settings(
+            ai_provider="openrouter",
+            ai_openrouter_models="shared/first,shared/second",
+            ai_routing_openrouter_models="router/first,router/second",
+            ai_customer_openrouter_models="writer/first",
+        )
+    )
+
+    assert settings.routing_openrouter_model_priority == ("router/first", "router/second")
+    assert settings.customer_openrouter_model_priority == ("writer/first",)
+    assert (
+        settings.model_copy(update={"ai_routing_openrouter_models": None})
+        .routing_openrouter_model_priority
+        == ("shared/first", "shared/second")
+    )
+
+
+def test_empty_optional_role_specific_openrouter_priorities_use_the_shared_list() -> None:
+    settings = Settings.model_validate(
+        valid_settings(
+            ai_openrouter_models="shared/first,shared/second",
+            ai_routing_openrouter_models="",
+            ai_customer_openrouter_models="  ",
+        )
+    )
+
+    assert settings.routing_openrouter_model_priority == ("shared/first", "shared/second")
+    assert settings.customer_openrouter_model_priority == ("shared/first", "shared/second")
 
 
 @pytest.mark.parametrize(

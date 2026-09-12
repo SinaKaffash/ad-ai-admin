@@ -14,8 +14,15 @@ from ad_ops.domains.ai_runtime.decision import (
 def test_customer_tone_policy_is_warm_without_impersonating_a_human() -> None:
     assert "warm, natural, respectful Persian" in CONVERSATIONAL_INSTRUCTIONS
     assert "Do not claim to be a human employee" in CONVERSATIONAL_INSTRUCTIONS
+    assert "سلام، وقت‌تون بخیر." in CONVERSATIONAL_INSTRUCTIONS
+    assert "Ask exactly one decision-making question at a time" in CONVERSATIONAL_INSTRUCTIONS
+    assert "never ask the customer to repeat" in CONVERSATIONAL_INSTRUCTIONS
+    assert "accepted current quotation" in CONVERSATIONAL_INSTRUCTIONS
+    assert "Do not use 'ممنونم' as a filler" in CONVERSATIONAL_INSTRUCTIONS
     assert "اطلاعات تأییدشده" not in INFORMATION_UNAVAILABLE
-    assert "راهنمایی‌تان" in INFORMATION_UNAVAILABLE
+    assert "با کمال میل راهنمایی‌تون می‌کنم" in INFORMATION_UNAVAILABLE
+    assert INFORMATION_UNAVAILABLE.startswith("سلام، وقت‌تون بخیر.")
+    assert "همکاران ما هم بررسی می‌کنند" not in INFORMATION_UNAVAILABLE
 
 
 def test_customer_reply_cannot_contain_a_secret_or_connection_string() -> None:

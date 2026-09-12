@@ -13,7 +13,9 @@ from ad_ops.shared.errors import ApplicationError
 logger = logging.getLogger(__name__)
 
 
-def build_ai_provider(settings: Settings) -> AIProvider:
+def build_ai_provider(
+    settings: Settings, *, openrouter_models: tuple[str, ...] | None = None
+) -> AIProvider:
     if settings.ai_provider == "ollama":
         return OllamaProvider(
             base_url=settings.ollama_base_url,
@@ -39,7 +41,7 @@ def build_ai_provider(settings: Settings) -> AIProvider:
             )
             attempts.extend(
                 (openrouter, _config("openrouter", model))
-                for model in settings.openrouter_model_priority
+                for model in (openrouter_models or settings.openrouter_model_priority)
             )
         attempts.append(
             (

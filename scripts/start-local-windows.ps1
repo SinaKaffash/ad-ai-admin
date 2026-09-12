@@ -25,6 +25,16 @@ function Test-LocalPort {
     return $null -ne (netstat -ano | Select-String -Pattern "^\s*TCP\s+\S+:$Port\s+\S+\s+LISTENING\s+\d+\s*$" | Select-Object -First 1)
 }
 
+function Test-OllamaReady {
+    try {
+        $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 3
+        return $response.StatusCode -eq 200
+    }
+    catch {
+        return $false
+    }
+}
+
 # Make non-AD_OPS secret references available to child processes without putting
 # credentials in command lines. Existing process-level variables take precedence.
 Get-Content -LiteralPath (Join-Path $projectRoot ".env") | ForEach-Object {
@@ -96,7 +106,19 @@ function Start-LocalProcess {
         -WorkingDirectory $WorkingDirectory -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $listener = Wait-LocalListener -Port $Port -Process $process -ErrorLog $stderr
-    $listenerProcess = Get-Process -Id $listener.OwningProcess -ErrorAction Stop
+        if ($Name -eq "ollama" -and $listener.OwningProcess -ne $process.Id) {
+            # A separately managed Ollama instance won the startup race. Do not
+            # write its PID to our run directory or let the stop script kill it.
+            if (-not $process.HasExited) {
+                Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+            }
+            if (Test-OllamaReady) {
+                Write-Host "Ollama became available at http://127.0.0.1:$Port; reusing it."
+                return
+            }
+            throw "Ollama port $Port was claimed by another process that is not healthy."
+        }
+        $listenerProcess = Get-Process -Id $listener.OwningProcess -ErrorAction Stop
     $record = "$($listenerProcess.Id)|$($listenerProcess.StartTime.ToUniversalTime().Ticks)"
     Set-Content -LiteralPath $pidFile -Value $record
     Write-Host "Started $Name (PID $($listenerProcess.Id)); logs: $stderr"
@@ -151,9 +173,25 @@ function Start-LocalBackgroundProcess {
     Write-Host "Started $Name (PID $($process.Id)); logs: $stderr"
 }
 
-if (-not (Test-LocalPort -Port 11434)) {
-    Start-LocalProcess -Name "ollama" -FilePath "ollama.exe" `
-        -ArgumentList @("serve") -WorkingDirectory $projectRoot -Port 11434
+if (Test-LocalPort -Port 11434) {
+    if (-not (Test-OllamaReady)) {
+        throw "Port 11434 is occupied, but the listener is not a healthy Ollama server."
+    }
+    Write-Host "Ollama is already healthy at http://127.0.0.1:11434; reusing it."
+}
+else {
+    try {
+        Start-LocalProcess -Name "ollama" -FilePath "ollama.exe" `
+            -ArgumentList @("serve") -WorkingDirectory $projectRoot -Port 11434
+    }
+    catch {
+        if (Test-OllamaReady) {
+            Write-Host "Ollama became available at http://127.0.0.1:11434; reusing it."
+        }
+        else {
+            throw
+        }
+    }
 }
 
 Start-LocalProcess -Name "api" -FilePath $python `

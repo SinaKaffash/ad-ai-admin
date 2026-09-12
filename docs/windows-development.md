@@ -6,7 +6,7 @@ HTTPS tunnel are not required for this development profile.
 ## 1. Your existing installation
 
 The local configuration uses PostgreSQL database `ad_ops`, Redis on port 6379,
-Ollama on port 11434 with `qwen3.5:4b`, private receipt files under `.local/storage`,
+Ollama on port 11434 with `qwen3.5:9b`, private receipt files under `.local/storage`,
 and a PostgreSQL polling worker. RabbitMQ is installed and running, but is bypassed
 by `AD_OPS_TASK_BACKEND=local`. The worker runs scheduled response and publishing
 work itself; do not also start Celery beat for this profile.
@@ -37,7 +37,7 @@ Start-Service RabbitMQ
 ```
 
 The launcher starts `ollama serve` if Ollama is not listening already. If the model
-is missing on a fresh machine, run `ollama pull qwen3.5:4b`.
+is missing on a fresh machine, run `ollama pull qwen3.5:9b`.
 
 ## 3. Install dependencies on a fresh checkout
 
@@ -69,7 +69,7 @@ AD_OPS_OBJECT_STORAGE_BACKEND=local
 AD_OPS_LOCAL_STORAGE_PATH=.local/storage
 AD_OPS_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
 AD_OPS_AI_PROVIDER=ollama
-AD_OPS_AI_MODEL=qwen3.5:4b
+AD_OPS_AI_MODEL=qwen3.5:9b
 AD_OPS_OLLAMA_BASE_URL=http://127.0.0.1:11434
 AD_OPS_AI_HTTP_TIMEOUT_SECONDS=120
 AD_OPS_LOG_LEVEL=INFO
@@ -320,7 +320,7 @@ inbound-to-draft-to-human-send flow has not been verified in this run.
 
 HTTP 200 from the webhook confirms ingestion, not generation or delivery. The local
 worker startup log reports its effective `ai_provider` and `ai_model`. For local Qwen,
-set `AD_OPS_AI_PROVIDER=ollama`, `AD_OPS_AI_MODEL=qwen3.5:4b`, and
+set `AD_OPS_AI_PROVIDER=ollama`, `AD_OPS_AI_MODEL=qwen3.5:9b`, and
 `AD_OPS_OLLAMA_BASE_URL=http://127.0.0.1:11434` in `.env`, then restart the worker.
 Environment variables inherited by the launcher override `.env`; clear stale provider
 or model overrides first. `AD_OPS_AI_TRUST_ENV=false` keeps Ollama requests independent

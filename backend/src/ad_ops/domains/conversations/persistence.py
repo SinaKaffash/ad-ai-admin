@@ -1164,6 +1164,8 @@ class SqlAlchemyConversationUnitOfWork:
                     PendingAiResponseRecord,
                     DecisionTraceRecord.provider,
                     DecisionTraceRecord.model,
+                    DecisionTraceRecord.response_category,
+                    DecisionTraceRecord.safe_error_code,
                 )
                 .outerjoin(
                     AutonomyDecisionRecord,
@@ -1195,8 +1197,17 @@ class SqlAlchemyConversationUnitOfWork:
             messages,
             tuple(self._note_view(note) for note in notes),
             tuple(
-                AiDraftView(item.id, item.text, item.state, item.created_at, provider, model)
-                for item, provider, model in ai_drafts
+                AiDraftView(
+                    item.id,
+                    item.text,
+                    item.state,
+                    item.created_at,
+                    provider,
+                    model,
+                    response_category,
+                    safe_error_code,
+                )
+                for item, provider, model, response_category, safe_error_code in ai_drafts
             ),
             page_rows[-1].id if len(rows) > limit else None,
         )

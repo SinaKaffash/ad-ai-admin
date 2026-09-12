@@ -203,4 +203,107 @@ async def test_catalog_profile_answer_bypasses_the_model_and_is_preserved_verbat
     service = DraftGenerationService(repository, decisions, autonomy, knowledge=knowledge)
 
     assert await service.generate_awaiting() == (response_id,)
-    assert decisions.decide.await_args.kwargs["application_decision"].customer_message == answer
+    application_decision = decisions.decide.await_args.kwargs["application_decision"]
+    assert application_decision.customer_message == answer
+    assert application_decision.selected_source_ids == ["catalog:channel-profile"]
+    assert decisions.decide.await_args.kwargs["response_category"].value == "published_answer"
+
+
+@pytest.mark.asyncio
+async def test_published_policy_answer_is_passed_to_the_customer_model() -> None:
+    response_id = uuid4()
+    organization_id = uuid4()
+    answer = "متن تبلیغ باید پیش از انتشار با قوانین کانال مطابقت داشته باشد."
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=6,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=(
+            ("INBOUND", "یک سوال دیگه داشتم"),
+            ("OUTBOUND", "حتماً، بفرمایید؛ سؤالتان چیست؟"),
+            ("INBOUND", "چه قوانینی برای درج تبلیغات وجود داره؟"),
+        ),
+        customer_message="چه قوانینی برای درج تبلیغات وجود داره؟",
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+    )
+    knowledge = SimpleNamespace(
+        retrieve=AsyncMock(
+            return_value=(
+                PublishedFact(
+                    "content:published-policy",
+                    None,
+                    "قوانین درج تبلیغات",
+                    answer,
+                    "policy",
+                    ("policy:published-policy:v2",),
+                ),
+            )
+        )
+    )
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=FAIL_CLOSED_DECISION,
+                provider="application",
+                model="published-fact-v1",
+                mechanism="published_catalog_guidance",
+            )
+        )
+    )
+    autonomy = SimpleNamespace(review=AsyncMock())
+
+    service = DraftGenerationService(repository, decisions, autonomy, knowledge=knowledge)
+
+    assert await service.generate_awaiting() == (response_id,)
+    assert "application_decision" not in decisions.decide.await_args.kwargs
+    assert decisions.decide.await_args.kwargs["context"].approved_knowledge[0].content == answer
+    assert knowledge.retrieve.await_args.args[2] == draft.customer_message
+
+
+@pytest.mark.asyncio
+async def test_unmatched_policy_question_is_sent_to_the_customer_model_for_review() -> None:
+    response_id = uuid4()
+    organization_id = uuid4()
+    question = "چه قوانینی برای درج تبلیغات وجود داره؟"
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=7,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=(("INBOUND", "یک سوال دیگه داشتم"), ("INBOUND", question)),
+        customer_message=question,
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+    )
+    knowledge = SimpleNamespace(retrieve=AsyncMock(return_value=()))
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=FAIL_CLOSED_DECISION,
+                provider="application",
+                model="published-fact-v1",
+                mechanism="published_catalog_guidance",
+            )
+        )
+    )
+    autonomy = SimpleNamespace(review=AsyncMock())
+
+    service = DraftGenerationService(repository, decisions, autonomy, knowledge=knowledge)
+
+    assert await service.generate_awaiting() == (response_id,)
+    assert "application_decision" not in decisions.decide.await_args.kwargs
+    assert decisions.decide.await_args.kwargs["context"].workflow_state[2].value is True

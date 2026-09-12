@@ -1,9 +1,37 @@
 # Structured AI runtime (draft-only)
 
+## Database-rendered facts and model-written replies
+
+Each debounced Telegram turn is routed through a bounded lead plan. An unambiguous published
+channel profile, tariff, catalog clarification, availability result, or order status is rendered
+directly from tenant-scoped PostgreSQL facts; it does not wait for, or permit alteration by, a
+model. Other customer-facing replies use a separate Persian-writing model, and the lead uses its
+low-cost model tier only for ambiguity. A provider outage on a deterministic low-risk
+conversational turn may use an application-owned non-commercial Persian fallback; unsafe output,
+prompt injection, unsupported commercial claims, and ambiguous turns become human-review drafts.
+Configure `AD_OPS_AI_ROUTING_MODEL` and `AD_OPS_AI_CUSTOMER_MODEL` for Ollama, or the matching
+role-specific `*_OPENROUTER_MODELS` priority lists for OpenRouter, independently to control cost.
+
 The AI runtime accepts an allowlisted `DecisionContext` and returns a strict
 `ConversationalDecision`. It has no sender dependency and never executes a requested tool. Every
 successful output is therefore only a Persian draft for staff review. A later workflow must still
 check the recorded conversation version before using a draft.
+
+## Advertising conversation pattern
+
+The customer-facing rules in
+[`telegram-advertising-conversation-pattern.md`](telegram-advertising-conversation-pattern.md)
+are part of every decision request, including tenants that already have an older versioned prompt.
+They require concise Iranian Persian, one decision-making question at a time, and collection of
+only the next missing campaign field. The workflow sequence is fixed: requirements, live eligible
+offer/quotation, customer acceptance, successful temporary hold, receipt submission, finance
+review, per-channel approval, authorised publication, and verified delivery links.
+
+The model cannot advance that sequence. It may request one narrow controlled tool, while the
+application service remains responsible for validation, authorization, state transition, and
+customer-safe rendering of commercial facts. Model-authored drafts that claim receipt/payment
+confirmation, a confirmed reservation, publication, or contain a URL/card-like number are discarded
+and require review. Approved catalog answers remain application-rendered with source evidence.
 
 ## Decision contract
 
@@ -11,8 +39,12 @@ Provider output must contain exactly these fields: `intent`, `confidence`,
 `extracted_requirements`, `missing_fields`, `next_action`, `requested_tool`, `requires_human`,
 `risk_level`, and `customer_message`. Unknown fields, coercible-but-wrong types, out-of-range
 confidence, unknown tools/actions, inconsistent tool selection, non-Persian customer text, and
-unsafe payment/receipt claims are rejected. Rejection returns a fixed human-review decision; raw
-provider output and exception messages are not retained.
+unsafe payment/receipt claims are rejected. Rejected provider output is discarded; the application
+uses a current-turn-aware, non-commercial Persian fallback only for an eligible low-risk provider
+outage, while raw provider output and exception messages are not retained. A published `POLICY` or
+`FAQ` answer is rendered directly from the tenant-scoped database without consulting the model. When
+a direct question has no matching published answer, the assistant routes it for review rather than
+restarting campaign intake.
 
 `requested_tool` is an allowlisted decision value, not an invocation. The list is limited to
 approved-knowledge lookup plus the service-backed operations documented in
@@ -53,8 +85,8 @@ new activation with both the prior activation ID and a reason. PostgreSQL reject
 deletes of prompt-version or activation rows.
 
 Each run stores provider, model, configuration version, prompt version, latency, token counts,
-requested tool, next action, conversation version, validated decision, outcome, and allowlisted
-error code/type. It stores a SHA-256 context fingerprint instead of raw context or provider output.
+requested tool, next action, conversation version, validated decision, outcome, response category,
+and allowlisted error code/type. It stores a SHA-256 context fingerprint instead of raw context or provider output.
 No receipt data or secrets are recorded by the runtime.
 
 The deterministic fake provider maps the exact current-batch section to fixed JSON and performs no
@@ -67,7 +99,29 @@ explicit human requests.
 
 ## Fail-closed behavior
 
-Schema failures, unsupported claims, metadata mismatch, prompt injection, timeouts, and provider
-errors produce `human_review_required` with a fixed safe Persian message. Autonomous sending still
-passes through the independent policy gate and is disabled by default. The current milestone
-intentionally provides no automated tool loop or prompt administration endpoint.
+Schema failures, unsupported claims, metadata mismatch, and prompt injection discard the provider
+result and require review. A timeout or provider error can use a fixed application-owned Persian
+clarification only when the deterministic lead has classified the turn as low-risk conversational;
+it makes no price, availability, payment, approval, reservation, or publishing claim. Autonomous
+sending still passes through the independent policy gate and is disabled by default; tenant and
+account kill switches, rollout eligibility, conversation mode, and freshness checks remain in
+force. The current milestone intentionally provides no automated tool loop or prompt administration
+endpoint.
+
+## Live Telegram reply facts
+
+The worker resolves customer-facing commercial facts from PostgreSQL before a
+provider is asked to draft a reply. Published channel profiles and tariffs are
+read from the account-scoped catalog; an unambiguous named-channel request for
+`امشب`, `امروز`, or `فردا` reads unclaimed open inventory slots; and an order
+status request reads only the latest order linked to the same conversation.
+Those replies are application-rendered in the Persian sales pattern and carry
+the matching policy evidence (`get_eligible_plans`, `get_slot_availability`,
+or `lookup_status`). A model cannot replace, extend, or fabricate those facts.
+
+This read path does not create commercial state. Capturing requirements,
+issuing or accepting quotations, creating a hold, submitting a receipt,
+finance review, approval, and publication continue through their existing
+authorized, idempotent application services. If a customer asks for a fact
+that is not yet represented by an authoritative record, the reply requests the
+smallest missing input or routes the turn to the controlled workflow.

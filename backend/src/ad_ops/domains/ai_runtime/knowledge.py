@@ -1,10 +1,11 @@
 """Read-only published facts shared by preview and live response generation."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 from difflib import SequenceMatcher
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,14 +13,27 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ad_ops.domains.ai_runtime.autonomy import EvidenceKind, ToolEvidence
 from ad_ops.domains.ai_runtime.context import KnowledgePassage
 from ad_ops.domains.ai_runtime.decision import (
+    FAIL_CLOSED_DECISION,
     ConversationalDecision,
+    CustomerTurnKind,
     DecisionIntent,
     NextAction,
     RiskLevel,
+    classify_customer_turn,
 )
 from ad_ops.domains.catalog.content import normalize_query
 from ad_ops.domains.catalog.content_persistence import ContentRecord, ContentVersionRecord
 from ad_ops.domains.catalog.persistence import ChannelRecord, SqlAlchemyCatalogUnitOfWork
+from ad_ops.domains.inventory.persistence import (
+    InventorySlotRecord,
+    SlotClaimRecord,
+    SlotHoldRecord,
+)
+from ad_ops.domains.orders.persistence import (
+    CampaignRequirementRecord,
+    OrderRecord,
+    QuotationRecord,
+)
 from ad_ops.infrastructure.database import SessionFactory
 
 # A customer commonly writes a channel name without its spacing or with a small
@@ -60,9 +74,27 @@ class PublishedFact:
 
     def evidence(self) -> ToolEvidence:
         plan = self.kind in {"plan", "catalog_summary"}
+        slot = self.kind == "slot_availability"
+        order = self.kind == "order_status"
         return ToolEvidence(
-            kind=EvidenceKind.ELIGIBLE_PLANS if plan else EvidenceKind.APPROVED_FAQ,
-            source_tool="get_eligible_plans" if plan else "lookup_approved_knowledge",
+            kind=(
+                EvidenceKind.ELIGIBLE_PLANS
+                if plan
+                else EvidenceKind.SLOT_AVAILABILITY
+                if slot
+                else EvidenceKind.ORDER_STATUS
+                if order
+                else EvidenceKind.APPROVED_FAQ
+            ),
+            source_tool=(
+                "get_eligible_plans"
+                if plan
+                else "get_slot_availability"
+                if slot
+                else "lookup_status"
+                if order
+                else "lookup_approved_knowledge"
+            ),
             source_version=self.id,
             source_versions=self.source_versions or (self.id,),
             customer_safe_text=self.text,
@@ -81,6 +113,7 @@ class PublishedKnowledgeReader:
         channel_id: UUID | None = None,
         *,
         channel_context: str | None = None,
+        conversation_id: UUID | None = None,
     ) -> tuple[PublishedFact, ...]:
         """Retrieve facts for the current turn, with optional prior channel references.
 
@@ -103,9 +136,12 @@ class PublishedKnowledgeReader:
             "برای",
         }
         requested_profile_fields = channel_profile_fields(query)
-        wants_plan = any(
-            w in query for w in ("پلن", "تعرفه", "قیمت", "هزینه", "تبلیغ", "plan", "price")
-        )
+        # Saying "I want to advertise in [channel]" begins a sales enquiry; it
+        # is not, by itself, a request to dump the tariff.  Keep that distinct
+        # from an explicit price/package question so the next reply can collect
+        # the one missing requirement (timing) in a natural way.
+        wants_plan = any(w in query for w in ("پلن", "تعرفه", "قیمت", "هزینه", "plan", "price"))
+        advertising_enquiry = any(w in query for w in ("تبلیغ", "رپورتاژ", "آگهی"))
         now = datetime.now(UTC)
         async with SqlAlchemyCatalogUnitOfWork(self.sessions) as uow:
             channels = list(
@@ -157,6 +193,11 @@ class PublishedKnowledgeReader:
                 # A profile question without an explicit or safely remembered
                 # channel reference must never be guessed by the model.
                 scored.append((30, catalog_channel_profile_clarification_fact()))
+            elif advertising_enquiry and named_channel_ids and not wants_plan:
+                matched_channels = tuple(
+                    channel for channel in channels if channel.id in named_channel_ids
+                )
+                scored.append((30, catalog_channel_enquiry_fact(matched_channels)))
             for channel in channels:
                 searchable = normalize_query(
                     " ".join(
@@ -211,10 +252,16 @@ class PublishedKnowledgeReader:
                     .limit(200)
                 )
             ).all()
+            turn_kind = classify_customer_turn(question)
             for content, version in rows:
                 data = version.payload
                 searchable = normalize_query(" ".join([data["title"], *data.get("questions", [])]))
                 score = len(words & set(searchable.split()))
+                # A rules question should prefer an explicitly published POLICY
+                # entry over a coincidental FAQ keyword match.  It remains scoped
+                # to the tenant, active channel scope, and published revision above.
+                if content.kind == "POLICY" and turn_kind is CustomerTurnKind.POLICY_OR_FAQ:
+                    score += 10
                 if score == 0:
                     continue
                 answer = data.get("answer", "")
@@ -241,7 +288,7 @@ class PublishedKnowledgeReader:
                                 content.channel_id,
                                 data["title"],
                                 answer[:3500],
-                                "knowledge",
+                                "policy" if content.kind == "POLICY" else "faq",
                             ),
                         )
                     )
@@ -320,37 +367,188 @@ class PublishedKnowledgeReader:
                 # return one relevant, published channel plan.
                 if not any(fact.kind == "plan" for _, fact in scored):
                     scored.append((10, catalog_tariff_fact()))
+            if conversation_id is not None:
+                live_fact = await _live_conversation_fact(
+                    uow.session,
+                    organization_id,
+                    conversation_id,
+                    query,
+                    tuple(channels),
+                )
+                if live_fact is not None:
+                    scored.append((40, live_fact))
             scored.sort(key=lambda item: (-item[0], item[1].id))
             return tuple(fact for _, fact in scored[:8])
 
 
+_STATUS_MARKERS = ("وضعیت", "قطعی شد", "کی میزنید", "کی می زنید", "اجرا شد", "لینک اجرا")
+_AVAILABILITY_MARKERS = ("امشب", "امروز", "فردا", "جای خالی", "ظرفیت", "ساعت")
+_ORDER_STATUS_TEXT = {
+    "AWAITING_RECEIPT": "در انتظار ارسال رسید پرداخت است.",
+    "PAYMENT_REVIEW": "رسید دریافت شده و برای بررسی مالی ثبت است.",
+    "PAID_PENDING_APPROVAL": "پرداخت پس از بررسی مالی ثبت شده و سفارش در انتظار تأیید کانال‌هاست.",
+    "PARTIALLY_APPROVED": "بخشی از تأییدهای کانال ثبت شده و بررسی بقیه ادامه دارد.",
+    "APPROVED": "تأییدهای لازم ثبت شده و مراحل زمان‌بندی انتشار در حال انجام است.",
+    "REJECTED": "برای ادامه این سفارش نیاز به بررسی توسط کارشناس است.",
+}
+
+
+async def _live_conversation_fact(
+    session: AsyncSession,
+    organization_id: UUID,
+    conversation_id: UUID,
+    query: str,
+    channels: tuple[ChannelRecord, ...],
+) -> PublishedFact | None:
+    """Render only live, tenant-scoped operational facts for one conversation.
+
+    This is intentionally a read boundary.  It cannot create requirements,
+    quotations, holds, receipts, approvals, or publication jobs; those remain
+    controlled service commands with their own authorization and idempotency.
+    """
+    if any(marker in query for marker in _STATUS_MARKERS):
+        order = await session.scalar(
+            select(OrderRecord)
+            .join(QuotationRecord, QuotationRecord.id == OrderRecord.quotation_id)
+            .join(
+                CampaignRequirementRecord,
+                CampaignRequirementRecord.id == QuotationRecord.requirement_id,
+            )
+            .where(
+                OrderRecord.organization_id == organization_id,
+                CampaignRequirementRecord.organization_id == organization_id,
+                CampaignRequirementRecord.conversation_id == conversation_id,
+            )
+            .order_by(OrderRecord.updated_at.desc())
+            .limit(1)
+        )
+        if order is not None:
+            text = _ORDER_STATUS_TEXT.get(order.state, "برای این سفارش بررسی بیشتری لازم است.")
+            return PublishedFact(
+                id=f"order:{order.id}:v{order.version}",
+                channel_id=None,
+                title="وضعیت سفارش",
+                text=f"وضعیت سفارش شما: {text}",
+                kind="order_status",
+                source_versions=(f"order:{order.id}:v{order.version}",),
+            )
+
+    if not _has_availability_request(query):
+        return None
+    channel = _single_channel(channels, query)
+    if channel is None:
+        return None
+    interval = _requested_day(query, datetime.now(UTC))
+    if interval is None:
+        return None
+    starts_at, ends_at = interval
+    candidate_slots = (
+        await session.scalars(
+            select(InventorySlotRecord)
+            .where(
+                InventorySlotRecord.organization_id == organization_id,
+                InventorySlotRecord.channel_id == channel.id,
+                InventorySlotRecord.state == "OPEN",
+                InventorySlotRecord.starts_at >= starts_at,
+                InventorySlotRecord.starts_at < ends_at,
+            )
+            .order_by(InventorySlotRecord.starts_at)
+        )
+    ).all()
+    now = datetime.now(UTC)
+    rows: list[InventorySlotRecord] = []
+    for slot in candidate_slots:
+        claim = await session.get(SlotClaimRecord, slot.id)
+        available = claim is None
+        if claim is not None and claim.claim_type == "HOLD":
+            hold = await session.get(SlotHoldRecord, claim.claim_id)
+            available = hold is not None and hold.state == "ACTIVE" and hold.expires_at <= now
+        if available:
+            rows.append(slot)
+        if len(rows) == 3:
+            break
+    if not rows:
+        return PublishedFact(
+            id=f"slots:{channel.id}:{starts_at.date().isoformat()}",
+            channel_id=channel.id,
+            title="ظرفیت روز",
+            text=(
+                f"برای {channel.name} در این بازه، جایگاه آزادی ثبت نشده است. "
+                "اگر زمان دیگری مدنظر دارید، لطفاً بفرمایید تا بررسی شود."
+            ),
+            kind="slot_availability",
+        )
+    local_zone = ZoneInfo("Asia/Tehran")
+    choices = " و ".join(slot.starts_at.astimezone(local_zone).strftime("%H:%M") for slot in rows)
+    source_ids = ",".join(str(slot.id) for slot in rows)
+    return PublishedFact(
+        id=f"slots:{channel.id}:{starts_at.date().isoformat()}:{source_ids}",
+        channel_id=channel.id,
+        title="ظرفیت روز",
+        text=(
+            f"برای {channel.name} در این بازه، ساعت‌های {choices} قابل انتخاب است. "
+            "کدام ساعت برای شما مناسب‌تر است؟"
+        ),
+        kind="slot_availability",
+    )
+
+
+def _single_channel(channels: tuple[ChannelRecord, ...], query: str) -> ChannelRecord | None:
+    normalized = normalize_query(query)
+    matches = [
+        channel
+        for channel in channels
+        if normalize_query(channel.name) in normalized
+        or (channel.telegram_username and normalize_query(channel.telegram_username) in normalized)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _requested_day(query: str, now: datetime) -> tuple[datetime, datetime] | None:
+    local_zone = ZoneInfo("Asia/Tehran")
+    local_now = now.astimezone(local_zone)
+    words = set(normalize_query(query).split())
+    # Temporal markers must be words, never substrings.  Otherwise a channel
+    # such as "خبرفردا" is incorrectly treated as an enquiry for tomorrow.
+    if "فردا" in words:
+        day = local_now.date() + timedelta(days=1)
+    elif "امشب" in words or "امروز" in words:
+        day = local_now.date()
+    else:
+        return None
+    start = datetime.combine(day, time.min, tzinfo=local_zone).astimezone(UTC)
+    return start, start + timedelta(days=1)
+
+
+def _has_availability_request(query: str) -> bool:
+    """Recognize an actual availability question without matching channel names."""
+    normalized = normalize_query(query)
+    words = set(normalized.split())
+    return (
+        any(marker in words for marker in _AVAILABILITY_MARKERS if " " not in marker)
+        or "جای خالی" in normalized
+    )
+
+
 def bind_published_answer(
-    decision: ConversationalDecision, facts: tuple[PublishedFact, ...]
+    decision: ConversationalDecision,
+    facts: tuple[PublishedFact, ...],
+    *,
+    allow_application_render: bool = True,
 ) -> tuple[ConversationalDecision, tuple[ToolEvidence, ...]]:
     selected = decision.selected_source_ids
-    deterministic_catalog_fact = next(
-        (
-            fact
-            for fact in facts
-            if fact.kind in {"catalog_clarification", "catalog_summary", "catalog_channel_summary"}
-        ),
-        None,
-    )
-    # This response is application-authored from the published catalog. It remains safe when a
-    # provider cannot select a passage, rather than producing an unhelpful fallback.
-    if deterministic_catalog_fact is not None and not selected:
-        return _bind_fact(decision, deterministic_catalog_fact)
+    # Compatibility for preview/admin callers that explicitly opt into an
+    # application-rendered fact. The live LLM-first generation flow disables
+    # this branch and never sends deterministic text on model failure.
+    if allow_application_render and decision == FAIL_CLOSED_DECISION and facts:
+        return _legacy_render_fact(facts[0])
     if not selected or decision.requires_human or decision.risk_level.value != "low":
         return decision, ()
     mapping = {f.id: f for f in facts}
     if len(set(selected)) != len(selected) or any(x not in mapping for x in selected):
-        from ad_ops.domains.ai_runtime.decision import FAIL_CLOSED_DECISION
-
         return FAIL_CLOSED_DECISION, ()
     chosen = [mapping[x] for x in selected]
     if len(chosen) != 1:
-        from ad_ops.domains.ai_runtime.decision import FAIL_CLOSED_DECISION
-
         return FAIL_CLOSED_DECISION, ()
     return _bind_fact(decision, chosen[0])
 
@@ -358,24 +556,54 @@ def bind_published_answer(
 def _bind_fact(
     decision: ConversationalDecision, fact: PublishedFact
 ) -> tuple[ConversationalDecision, tuple[ToolEvidence, ...]]:
-    updated = decision.model_copy(
-        update={
-            # This text and its evidence originate in the application-owned,
-            # published catalogue, not in untrusted model output.  A fail-closed
-            # model result must not lower confidence in this independently verified
-            # answer and strand a customer turn in draft-only state.
-            "confidence": 1.0,
-            "intent": DecisionIntent.PLAN_EXPLANATION
+    # The model writes customer-facing Persian, but it may only use material in
+    # the selected fact packet.  Numeric prices, links and other hard claims are
+    # compared before autonomy receives a trusted evidence object.
+    if not _reply_is_supported_by_fact(decision.customer_message, fact.text):
+        return FAIL_CLOSED_DECISION, ()
+    evidence = fact.evidence().model_copy(
+        update={"customer_safe_text": decision.customer_message}
+    )
+    return decision, (evidence,)
+
+
+def _legacy_render_fact(
+    fact: PublishedFact,
+) -> tuple[ConversationalDecision, tuple[ToolEvidence, ...]]:
+    return (
+        ConversationalDecision(
+            selected_source_ids=[fact.id],
+            intent=DecisionIntent.SLOT_AVAILABILITY
+            if fact.kind == "slot_availability"
+            else DecisionIntent.ORDER_STATUS
+            if fact.kind == "order_status"
+            else DecisionIntent.PLAN_EXPLANATION
             if fact.kind in {"plan", "catalog_summary"}
             else DecisionIntent.ORDINARY_QUESTION,
-            "next_action": NextAction.ANSWER,
-            "requested_tool": None,
-            "requires_human": False,
-            "risk_level": RiskLevel.LOW,
-            "customer_message": fact.text,
-        }
+            confidence=1.0,
+            extracted_requirements={},
+            missing_fields=[],
+            next_action=NextAction.ANSWER,
+            requested_tool=None,
+            requires_human=False,
+            risk_level=RiskLevel.LOW,
+            customer_message=fact.text,
+        ),
+        (fact.evidence(),),
     )
-    return updated, (fact.evidence(),)
+
+
+def _reply_is_supported_by_fact(reply: str, fact_text: str) -> bool:
+    """Require all price-like numbers and URLs in a reply to exist in its fact packet."""
+    import re
+
+    def tokens(value: str) -> set[str]:
+        normalized = value.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+        return set(re.findall(r"https?://\S+|(?<!\d)\d[\d,٫]*(?!\d)", normalized))
+
+    reply_tokens = tokens(reply)
+    fact_tokens = tokens(fact_text)
+    return reply_tokens <= fact_tokens
 
 
 def resolve_channel_match(
@@ -544,13 +772,31 @@ def catalog_tariff_fact(channel_name: str | None = None) -> PublishedFact:
     )
 
 
+def catalog_channel_enquiry_fact(channels: tuple[ChannelRecord, ...]) -> PublishedFact:
+    """Acknowledge a known placement and ask only for the missing timing."""
+    if not channels:
+        raise ValueError("at least one named channel is required")
+    names = " و ".join(f"«{channel.name}»" for channel in channels)
+    return PublishedFact(
+        "catalog:channel-enquiry",
+        None,
+        "شروع درخواست تبلیغ",
+        (
+            f"حتماً. برای تبلیغ در کانال {names}، لطفاً تاریخ و ساعت مدنظرتون رو بفرمایید "
+            "تا ظرفیت همان بازه رو بررسی کنم."
+        ),
+        "catalog_clarification",
+        tuple(f"channel:{channel.id}" for channel in channels),
+    )
+
+
 def catalog_plan_summaries_fact(
     channel_summaries: tuple[tuple[UUID, str, tuple[tuple[str, str], ...]], ...]
 ) -> PublishedFact:
     """Create one complete, bounded Telegram tariff from current plan rows."""
     if not channel_summaries:
         raise ValueError("at least one channel tariff is required")
-    heading = "تعرفه‌های منتشرشده برای تبلیغ:\n"
+    heading = "حتماً. تعرفه فعلی تبلیغ به این صورت است:\n"
     lines: list[str] = []
     source_versions: list[str] = []
     for _channel_id, channel_name, plan_lines in channel_summaries:
@@ -558,7 +804,11 @@ def catalog_plan_summaries_fact(
         for line, source_version in plan_lines:
             lines.append(line)
             source_versions.append(source_version)
-    text = heading + "\n".join(lines)
+    text = (
+        heading
+        + "\n".join(lines)
+        + "\nدر صورت تمایل، زمان مدنظرتون رو هم بفرمایید تا ظرفیتش رو بررسی کنم."
+    )
     # Telegram limits text messages to 4096 characters. Never silently drop a
     # plan or price: an oversized published tariff is rejected for human review
     # rather than sent as a misleading partial list.

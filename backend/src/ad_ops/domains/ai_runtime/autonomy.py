@@ -27,6 +27,7 @@ MINIMUM_CONFIDENCE = 0.85
 class EvidenceKind(StrEnum):
     APPROVED_FAQ = "approved_faq"
     ELIGIBLE_PLANS = "eligible_plans"
+    SLOT_AVAILABILITY = "slot_availability"
     RECEIPT_RECEIVED = "receipt_received"
     ORDER_STATUS = "order_status"
 
@@ -120,6 +121,7 @@ _ALLOWLIST = frozenset(
         DecisionIntent.ORDINARY_QUESTION,
         DecisionIntent.CAMPAIGN_REQUIREMENTS,
         DecisionIntent.PLAN_EXPLANATION,
+        DecisionIntent.SLOT_AVAILABILITY,
         DecisionIntent.RECEIPT_ACKNOWLEDGMENT,
         DecisionIntent.ORDER_STATUS,
     }
@@ -127,12 +129,14 @@ _ALLOWLIST = frozenset(
 _EVIDENCE_BY_INTENT = {
     DecisionIntent.ORDINARY_QUESTION: EvidenceKind.APPROVED_FAQ,
     DecisionIntent.PLAN_EXPLANATION: EvidenceKind.ELIGIBLE_PLANS,
+    DecisionIntent.SLOT_AVAILABILITY: EvidenceKind.SLOT_AVAILABILITY,
     DecisionIntent.RECEIPT_ACKNOWLEDGMENT: EvidenceKind.RECEIPT_RECEIVED,
     DecisionIntent.ORDER_STATUS: EvidenceKind.ORDER_STATUS,
 }
 _SOURCE_BY_EVIDENCE = {
     EvidenceKind.APPROVED_FAQ: "lookup_approved_knowledge",
     EvidenceKind.ELIGIBLE_PLANS: "get_eligible_plans",
+    EvidenceKind.SLOT_AVAILABILITY: "get_slot_availability",
     EvidenceKind.RECEIPT_RECEIVED: "attach_receipt",
     EvidenceKind.ORDER_STATUS: "lookup_status",
 }
@@ -218,6 +222,7 @@ class AutonomyPolicyGate:
             DecisionIntent.ORDINARY_QUESTION: NextAction.ANSWER,
             DecisionIntent.CAMPAIGN_REQUIREMENTS: NextAction.ASK_FOR_REQUIREMENTS,
             DecisionIntent.PLAN_EXPLANATION: NextAction.ANSWER,
+            DecisionIntent.SLOT_AVAILABILITY: NextAction.ANSWER,
             DecisionIntent.RECEIPT_ACKNOWLEDGMENT: NextAction.ACKNOWLEDGE_RECEIPT,
             DecisionIntent.ORDER_STATUS: NextAction.ANSWER,
         }.get(decision.intent)
@@ -248,7 +253,10 @@ class AutonomyPolicyGate:
             or decision.intent is not DecisionIntent.PLAN_EXPLANATION
         ):
             return [AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM]
-        if _AVAILABILITY_CLAIMS.search(decision.customer_message):
+        if _AVAILABILITY_CLAIMS.search(decision.customer_message) and (
+            EvidenceKind.SLOT_AVAILABILITY not in evidence_kinds
+            or decision.intent is not DecisionIntent.SLOT_AVAILABILITY
+        ):
             return [AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM]
         required = _EVIDENCE_BY_INTENT.get(decision.intent)
         matching = [item for item in candidate.evidence if item.kind is required]

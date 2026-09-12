@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from ad_ops.domains.ai_runtime.context import DecisionContext, context_sections
 from ad_ops.domains.ai_runtime.decision import (
@@ -19,6 +19,8 @@ from ad_ops.domains.ai_runtime.decision import (
     ConversationalDecision,
     DecisionIntent,
     NextAction,
+    RiskLevel,
+    safe_fallback_decision,
 )
 from ad_ops.domains.ai_runtime.ports import DecisionTraceStore, PromptRegistry
 from ad_ops.domains.ai_runtime.provider import (
@@ -37,6 +39,13 @@ logger = logging.getLogger(__name__)
 class DraftStatus(StrEnum):
     READY_FOR_REVIEW = "ready_for_review"
     HUMAN_REVIEW_REQUIRED = "human_review_required"
+
+
+class ResponseCategory(StrEnum):
+    MODEL_REPLY = "model_reply"
+    PUBLISHED_ANSWER = "published_answer"
+    KNOWLEDGE_HANDOFF = "knowledge_handoff"
+    SAFE_FALLBACK = "safe_fallback"
 
 
 class DraftOutcome(BaseModel):
@@ -72,6 +81,8 @@ class DecisionTrace(BaseModel):
     decision: ConversationalDecision
     safe_error_code: str | None
     safe_error_type: str | None
+    response_category: ResponseCategory
+    orchestration_plan: dict[str, JsonValue] | None = None
     created_at: datetime
 
 
@@ -105,6 +116,9 @@ class DraftDecisionService:
         conversation_version: int,
         context: DecisionContext,
         application_decision: ConversationalDecision | None = None,
+        response_category: ResponseCategory | None = None,
+        orchestration_plan: dict[str, JsonValue] | None = None,
+        allow_safe_fallback: bool = False,
     ) -> DraftOutcome:
         """Create an auditable draft from a provider or verified application fact.
 
@@ -125,9 +139,13 @@ class DraftDecisionService:
         decision = FAIL_CLOSED_DECISION
         effective_config = self._config
         selection_mechanism = "fail_closed"
+        category = ResponseCategory.MODEL_REPLY
 
         if application_decision is not None:
-            _validate_business_safety(application_decision)
+            # The generation service may supply this only after it has rendered
+            # an exact, tenant-scoped published fact.  Unlike provider output,
+            # such a fact may legitimately contain the channel's public URL.
+            _validate_business_safety(application_decision, allow_verified_urls=True)
             _validate_reply_action(application_decision)
             decision = application_decision
             effective_config = ProviderConfig(
@@ -138,6 +156,7 @@ class DraftDecisionService:
                 max_output_tokens=self._config.max_output_tokens,
             )
             selection_mechanism = "published_catalog_guidance"
+            category = response_category or ResponseCategory.PUBLISHED_ANSWER
         elif _contains_prompt_injection(context):
             error_code = "PROMPT_INJECTION_DETECTED"
             error_type = "PolicyViolation"
@@ -182,9 +201,27 @@ class DraftDecisionService:
                     error_code = _safe_error_code(exc)
                     error_type = type(exc).__name__[:80]
 
+        # A provider outage must not leave an ordinary greeting or small-talk
+        # turn unanswered. Only the caller's deterministic lead plan may opt
+        # into this non-commercial fallback. Prompt injection, schema/safety
+        # rejection, and any ambiguous or commercial turn remain review-only.
+        if (
+            allow_safe_fallback
+            and error_code in {"AI_PROVIDER_TIMEOUT", "AI_PROVIDER_FAILED"}
+            and not _contains_prompt_injection(context)
+        ):
+            decision = safe_fallback_decision(
+                "\n".join(item.text for item in context.customer_message_batch)
+            )
+            category = ResponseCategory.SAFE_FALLBACK
+            selection_mechanism = "application_safe_fallback"
+
         status = (
             DraftStatus.HUMAN_REVIEW_REQUIRED
-            if decision.requires_human or error_code is not None
+            if (
+                decision.requires_human
+                or (error_code is not None and category is not ResponseCategory.SAFE_FALLBACK)
+            )
             else DraftStatus.READY_FOR_REVIEW
         )
         trace = DecisionTrace(
@@ -206,6 +243,8 @@ class DraftDecisionService:
             decision=decision,
             safe_error_code=error_code,
             safe_error_type=error_type,
+            response_category=category,
+            orchestration_plan=orchestration_plan,
             created_at=self._clock(),
         )
         await self._traces.record(trace)
@@ -256,11 +295,24 @@ def _contains_prompt_injection(context: DecisionContext) -> bool:
     )
 
 
-def _validate_business_safety(decision: ConversationalDecision) -> None:
-    if decision.intent is DecisionIntent.RECEIPT_ACKNOWLEDGMENT:
-        normalized = decision.customer_message.replace("‌", " ")
-        if re.search(r"(پرداخت|رسید|واریز).{0,24}(تأیید|تا[یي]ید) شد", normalized):
-            raise ValueError("receipt acknowledgment claimed validation")
+def _validate_business_safety(
+    decision: ConversationalDecision, *, allow_verified_urls: bool = False
+) -> None:
+    """Reject customer-facing claims that this draft-only boundary cannot authorize.
+
+    Published catalog text is rendered later by ``bind_published_answer`` and
+    controlled workflow messages are rendered from their service result.  A
+    provider draft therefore has no authority to state these completed states.
+    """
+    normalized = decision.customer_message.replace("‌", " ")
+    if re.search(r"(پرداخت|رسید|واریز).{0,24}(تأیید|تا[یي]ید) شد", normalized):
+        raise ValueError("receipt acknowledgment claimed validation")
+    if re.search(r"(رزرو|نگه ?داشتن|هولد).{0,24}(قطعی|تأیید|تا[یي]ید) شد", normalized):
+        raise ValueError("draft claimed a confirmed reservation")
+    if re.search(r"(تبلیغ|آگهی).{0,24}(منتشر|اجرا) شد", normalized):
+        raise ValueError("draft claimed publication")
+    if not allow_verified_urls and re.search(r"https?://|(?:\d[ -]?){13,19}", normalized):
+        raise ValueError("draft contained an unverified payment or publication detail")
 
 
 def _validate_completion(completion: ProviderCompletion) -> ConversationalDecision:
@@ -268,8 +320,40 @@ def _validate_completion(completion: ProviderCompletion) -> ConversationalDecisi
 
     candidate = ConversationalDecision.model_validate_json(completion.output_json)
     _validate_business_safety(candidate)
-    _validate_reply_action(candidate)
+    try:
+        _validate_reply_action(candidate)
+    except ValueError:
+        # Smaller local models commonly choose the right intent and safe Persian
+        # text but pair it with the neighbouring action enum.  Correct only that
+        # metadata mismatch; never repair tool requests, human handoffs, risk, or
+        # customer text. The autonomy gate still validates evidence and claims.
+        repaired = _repair_safe_action(candidate)
+        if repaired is None:
+            raise
+        return repaired
     return candidate
+
+
+def _repair_safe_action(candidate: ConversationalDecision) -> ConversationalDecision | None:
+    if (
+        candidate.requires_human
+        or candidate.risk_level is not RiskLevel.LOW
+        or candidate.requested_tool is not None
+    ):
+        return None
+    expected = {
+        DecisionIntent.GREETING: NextAction.ANSWER,
+        DecisionIntent.CLARIFICATION: NextAction.ANSWER,
+        DecisionIntent.CAMPAIGN_REQUIREMENTS: NextAction.ASK_FOR_REQUIREMENTS,
+    }.get(candidate.intent)
+    if expected is None:
+        return None
+    repaired = candidate.model_copy(update={"next_action": expected})
+    try:
+        _validate_reply_action(repaired)
+    except ValueError:
+        return None
+    return repaired
 
 
 def _reject_invalid_completion(completion: ProviderCompletion) -> None:

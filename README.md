@@ -196,7 +196,7 @@ node --version         # 22.x
 psql --version
 redis-cli --version
 ollama --version
-ollama list            # must contain qwen3.5:4b
+ollama list            # must contain qwen3.5:9b
 
 Get-Service postgresql*, Redis, RabbitMQ -ErrorAction SilentlyContinue
 Test-NetConnection 127.0.0.1 -Port 5432
@@ -239,8 +239,11 @@ AD_OPS_OBJECT_STORAGE_BACKEND=local
 AD_OPS_LOCAL_STORAGE_PATH=.local/storage
 AD_OPS_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
 AD_OPS_AI_PROVIDER=openrouter
-AD_OPS_AI_OPENROUTER_MODELS=google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free
-AD_OPS_AI_FALLBACK_MODEL=qwen3.5:4b
+AD_OPS_AI_OPENROUTER_MODELS=nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free
+AD_OPS_AI_FALLBACK_MODEL=qwen3.5:9b
+# Optional: separate ordered OpenRouter lists for the ambiguity router and customer writer.
+# AD_OPS_AI_ROUTING_OPENROUTER_MODELS=
+# AD_OPS_AI_CUSTOMER_OPENROUTER_MODELS=
 AD_OPS_OLLAMA_BASE_URL=http://127.0.0.1:11434
 AD_OPS_SESSION_COOKIE_SECURE=false
 AD_OPS_PRODUCTION_PUBLISHING_ENABLED=false
@@ -319,11 +322,18 @@ describes that account-side flow.
 Set `AD_OPS_TASK_BACKEND=local`, `AD_OPS_OBJECT_STORAGE_BACKEND=local`, and
 `AD_OPS_AI_PROVIDER=openrouter` in `.env`. Set `OPENROUTER_API_KEY` locally, then edit the
 comma-separated `AD_OPS_AI_OPENROUTER_MODELS` ordered list: any valid OpenRouter model ID can
-be added, removed, or reordered, and its first entry is always tried first. Restart the local
-worker after changing the list. Install the
-`AD_OPS_AI_FALLBACK_MODEL` (default `qwen3.5:4b`) in Ollama. The application tries every
-OpenRouter model before the local fallback. The startup script starts `ollama serve` when port 11434 is not already listening,
+be added, removed, or reordered, and its first entry is always tried first. Each API model is
+tried once; timeouts, provider restrictions, invalid responses, and schema/safety rejections
+advance to the next entry. Restart the local worker after changing the list. Install the
+`AD_OPS_AI_FALLBACK_MODEL` (default `qwen3.5:9b`) in Ollama. It is used only after every
+OpenRouter model has failed. The startup script starts `ollama serve` when port 11434 is not already listening,
 as well as the native worker, API, and dashboard.
+
+To use different OpenRouter priorities for the small ambiguity router and the customer-facing
+writer, set `AD_OPS_AI_ROUTING_OPENROUTER_MODELS` and/or
+`AD_OPS_AI_CUSTOMER_OPENROUTER_MODELS`. When either is empty, that role uses the shared ordered
+list. For Ollama, use `AD_OPS_AI_ROUTING_MODEL` and `AD_OPS_AI_CUSTOMER_MODEL` instead. Never
+put local Ollama tags in an OpenRouter list.
 When `AD_OPS_TELEGRAM_POLLING_ACCOUNT_ID` is set, it also starts the local webhook and a
 development polling bridge for the four supported Telegram Business update types. This permits
 local testing without an HTTPS tunnel; do not run the poller alongside a configured Telegram

@@ -120,22 +120,50 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
         if operation == "generate":
             if settings.ai_provider == "disabled":
                 return ()
-            provider = build_ai_provider(settings)
+            # ``ai_openrouter_models`` contains provider-valid model IDs and is
+            # always attempted in configured order before the Ollama fallback.
+            # Never pass an Ollama tag such as qwen3.5:9b to OpenRouter.
+            customer_provider = build_ai_provider(
+                settings,
+                openrouter_models=settings.customer_openrouter_model_priority,
+            )
+            customer_model = (
+                settings.customer_openrouter_model_priority[0]
+                if settings.ai_provider == "openrouter"
+                else settings.customer_model
+            )
             decisions = DraftDecisionService(
-                provider,
+                customer_provider,
                 SqlAlchemyPromptRegistry(sessions),
                 SqlAlchemyDecisionTraceStore(sessions),
                 ProviderConfig(
                     provider=settings.ai_provider,
-                    model=settings.ai_model,
-                    config_version=f"{settings.ai_provider}-v1",
+                    model=customer_model,
+                    config_version=f"{settings.ai_provider}-customer-v1",
+                    max_output_tokens=settings.ai_customer_max_output_tokens,
                 ),
+                prompt_key="conversation.customer_reply",
             )
             generator = DraftGenerationService(
                 SqlAlchemyDraftInputRepository(sessions),
                 decisions,
                 AutonomousMessagingService(lambda: SqlAlchemyAutonomyUnitOfWork(sessions)),
                 knowledge=PublishedKnowledgeReader(sessions),
+                routing_provider=build_ai_provider(
+                    settings,
+                    openrouter_models=settings.routing_openrouter_model_priority,
+                ),
+                routing_prompts=SqlAlchemyPromptRegistry(sessions),
+                routing_config=ProviderConfig(
+                    provider=settings.ai_provider,
+                    model=(
+                        settings.routing_openrouter_model_priority[0]
+                        if settings.ai_provider == "openrouter"
+                        else settings.ai_routing_model
+                    ),
+                    config_version=f"{settings.ai_provider}-routing-v1",
+                    max_output_tokens=settings.ai_routing_max_output_tokens,
+                ),
             )
             return await generator.generate_awaiting()
         if operation == "due":

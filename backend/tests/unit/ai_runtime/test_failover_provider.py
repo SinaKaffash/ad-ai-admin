@@ -47,7 +47,7 @@ async def test_failover_uses_next_model_and_preserves_sampling_configuration() -
             ),
             (
                 fallback,
-                ProviderConfig(provider="ollama", model="qwen3.5:4b", config_version="ollama-v1"),
+                ProviderConfig(provider="ollama", model="qwen3.5:9b", config_version="ollama-v1"),
             ),
         )
     )
@@ -56,9 +56,45 @@ async def test_failover_uses_next_model_and_preserves_sampling_configuration() -
 
     assert len(failed.requests) == 1
     assert fallback.requests[0].config.provider == "ollama"
-    assert fallback.requests[0].config.model == "qwen3.5:4b"
+    assert fallback.requests[0].config.model == "qwen3.5:9b"
     assert fallback.requests[0].config.temperature == 0.4
-    assert completion.model == "qwen3.5:4b"
+    assert completion.model == "qwen3.5:9b"
+
+
+@pytest.mark.asyncio
+async def test_failover_attempts_every_openrouter_model_before_local_qwen() -> None:
+    first_api = DeterministicFakeProvider({}, failure=TimeoutError())
+    second_api = DeterministicFakeProvider({}, failure=ValueError("restricted model"))
+    third_api = DeterministicFakeProvider({}, failure=ValueError("invalid JSON"))
+    local_qwen = DeterministicFakeProvider({"[]": '{"answer":"ok"}'})
+    provider = FailoverProvider(
+        (
+            (
+                first_api,
+                ProviderConfig(provider="openrouter", model="first", config_version="v1"),
+            ),
+            (
+                second_api,
+                ProviderConfig(provider="openrouter", model="second", config_version="v1"),
+            ),
+            (
+                third_api,
+                ProviderConfig(provider="openrouter", model="third", config_version="v1"),
+            ),
+            (
+                local_qwen,
+                ProviderConfig(provider="ollama", model="qwen3.5:9b", config_version="v1"),
+            ),
+        ),
+        openrouter_attempt_timeout_seconds=1,
+    )
+
+    completion = await provider.complete(_request())
+
+    assert [len(item.requests) for item in (first_api, second_api, third_api)] == [1, 1, 1]
+    assert len(local_qwen.requests) == 1
+    assert completion.provider == "ollama"
+    assert completion.model == "qwen3.5:9b"
 
 
 @pytest.mark.asyncio
@@ -75,7 +111,7 @@ async def test_failover_logs_the_selected_model_and_mechanism(
             ),
             (
                 DeterministicFakeProvider({"[]": '{"answer":"ok"}'}),
-                ProviderConfig(provider="ollama", model="qwen3.5:4b", config_version="ollama-v1"),
+                ProviderConfig(provider="ollama", model="qwen3.5:9b", config_version="ollama-v1"),
             ),
         )
     )
@@ -88,7 +124,7 @@ async def test_failover_logs_the_selected_model_and_mechanism(
     )
     assert selected.fields == {
         "provider": "ollama",
-        "model": "qwen3.5:4b",
+        "model": "qwen3.5:9b",
         "attempt": 2,
         "attempt_count": 2,
         "mechanism": "local_qwen_fallback",
