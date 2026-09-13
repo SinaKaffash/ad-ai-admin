@@ -404,6 +404,45 @@ async def test_ingestion_to_generated_reply_obeys_mode_and_sends_once(
 
 
 @pytest.mark.asyncio
+async def test_draft_context_contains_exactly_ten_prior_customer_messages(
+    postgres_messaging,
+) -> None:
+    from ad_ops.domains.ai_runtime.generation import PendingDraft
+    from ad_ops.domains.ai_runtime.persistence import SqlAlchemyDraftInputRepository
+    from ad_ops.domains.ai_runtime.policy import IntentDelayPolicy
+    from ad_ops.domains.ai_runtime.service import ResponseEngine
+
+    factory, account_id, organization_id, _ = postgres_messaging
+    now = datetime(2026, 1, 2, tzinfo=UTC)
+    await ingest_fixture(factory, account_id, "business_connection.json", now)
+    for index in range(1, 13):
+        await ingest_synthetic_message(
+            factory,
+            account_id,
+            update_id=9200 + index,
+            message_id=100 + index,
+            now=now + timedelta(seconds=index),
+        )
+
+    engine = ResponseEngine(
+        factory,
+        IntentDelayPolicy(),
+        clock=lambda: now + timedelta(seconds=90),
+    )
+    (response_id,) = await engine.materialize_due_batches()
+    repository = SqlAlchemyDraftInputRepository(factory._session_factory)
+
+    draft = await repository.load(PendingDraft(response_id, organization_id))
+
+    assert draft is not None
+    assert draft.customer_message == "message-112"
+    assert draft.recent_messages == tuple(
+        ("INBOUND", f"message-{message_id}") for message_id in range(102, 112)
+    )
+    assert all(text != draft.customer_message for _, text in draft.recent_messages)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", list(ConversationMode))
 async def test_materialization_preserves_drafts_and_never_bypasses_send_policy(
     postgres_messaging, mode

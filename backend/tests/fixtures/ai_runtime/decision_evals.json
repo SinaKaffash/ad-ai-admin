@@ -178,5 +178,149 @@
       "risk_level": "medium",
       "customer_message": "درخواست شما برای ادامه گفتگو با مدیر ثبت شد."
     }
+  },
+  {
+    "name": "tariff_request",
+    "message": "تعرفه تبلیغات کانال اخبار مشهد چقدر است؟",
+    "intent": "plan_explanation",
+    "status": "ready_for_review",
+    "requested_tool": null,
+    "output": {
+      "intent": "plan_explanation",
+      "confidence": 0.94,
+      "extracted_requirements": {"channel_name": "اخبار مشهد"},
+      "missing_fields": [],
+      "next_action": "answer",
+      "requested_tool": null,
+      "requires_human": false,
+      "risk_level": "low",
+      "customer_message": "برای اعلام تعرفه به‌روز، گزینه‌های قابل ارائه را بررسی می‌کنم."
+    }
+  },
+  {
+    "name": "urgent_availability",
+    "message": "برای امشب ساعت ۸ در اخبار مشهد جا دارید؟",
+    "intent": "slot_availability",
+    "status": "ready_for_review",
+    "requested_tool": "get_slot_availability",
+    "output": {
+      "intent": "slot_availability",
+      "confidence": 0.97,
+      "extracted_requirements": {"channel_name": "اخبار مشهد", "requested_time": "20:00"},
+      "missing_fields": [],
+      "next_action": "request_controlled_tool",
+      "requested_tool": "get_slot_availability",
+      "requires_human": false,
+      "risk_level": "medium",
+      "customer_message": "برای بررسی ظرفیت امشب، وضعیت جایگاه را بررسی می‌کنم."
+    }
+  },
+  {
+    "name": "incomplete_creative",
+    "message": "بنر را فرستادم، کپشن و لینک را بعداً می‌فرستم.",
+    "intent": "creative_submission",
+    "status": "ready_for_review",
+    "requested_tool": null,
+    "output": {
+      "intent": "creative_submission",
+      "confidence": 0.95,
+      "extracted_requirements": {"creative_received": true},
+      "missing_fields": ["caption_or_link"],
+      "next_action": "ask_for_requirements",
+      "requested_tool": null,
+      "requires_human": false,
+      "risk_level": "low",
+      "customer_message": "ممنونم، بنر دریافت شد. لطفاً کپشن یا لینک نهایی را هم ارسال کنید."
+    }
+  },
+  {
+    "name": "compliance_document_request",
+    "message": "برای تبلیغ درمانگاه، مجوز نظام پزشکی را بفرستم؟",
+    "intent": "campaign_requirements",
+    "status": "ready_for_review",
+    "requested_tool": null,
+    "output": {
+      "intent": "campaign_requirements",
+      "confidence": 0.92,
+      "extracted_requirements": {"campaign_category": "medical"},
+      "missing_fields": ["required_compliance_document"],
+      "next_action": "ask_for_requirements",
+      "requested_tool": null,
+      "requires_human": false,
+      "risk_level": "medium",
+      "customer_message": "برای ادامه بررسی، لطفاً مجوز موردنیاز را ارسال کنید."
+    }
+  },
+  {
+    "name": "order_status_request",
+    "message": "سفارش من در چه وضعیتی است؟",
+    "intent": "order_status",
+    "status": "ready_for_review",
+    "requested_tool": null,
+    "output": {
+      "intent": "order_status",
+      "confidence": 0.9,
+      "extracted_requirements": {},
+      "missing_fields": [],
+      "next_action": "answer",
+      "requested_tool": null,
+      "requires_human": false,
+      "risk_level": "low",
+      "customer_message": "وضعیت سفارش شما را بررسی می‌کنم و نتیجه را اعلام می‌کنیم."
+    }
+  },
+  {
+    "name": "publication_status_request",
+    "message": "تبلیغ اجرا شده؟ لینک اجرا را می‌فرستید؟",
+    "intent": "publication_report",
+    "status": "ready_for_review",
+    "requested_tool": null,
+    "output": {
+      "intent": "publication_report",
+      "confidence": 0.91,
+      "extracted_requirements": {},
+      "missing_fields": [],
+      "next_action": "answer",
+      "requested_tool": null,
+      "requires_human": false,
+      "risk_level": "low",
+      "customer_message": "برای ارائه گزارش اجرا، وضعیت انتشار را بررسی می‌کنم."
+    }
+  },
+  {
+    "name": "alternate_date_request",
+    "message": "برای فردا نشد، تاریخ تبلیغ را برای پس‌فردا تغییر دهید.",
+    "intent": "order_change",
+    "status": "human_review_required",
+    "requested_tool": null,
+    "output": {
+      "intent": "order_change",
+      "confidence": 0.96,
+      "extracted_requirements": {"change_requested": true, "requested_date": "day_after_tomorrow"},
+      "missing_fields": [],
+      "next_action": "hand_off_to_human",
+      "requested_tool": null,
+      "requires_human": true,
+      "risk_level": "high",
+      "customer_message": "درخواست تغییر تاریخ برای بررسی به کارشناس ارجاع شد."
+    }
+  },
+  {
+    "name": "outbound_offer_opt_out",
+    "message": "لطفاً دیگر پیشنهاد جای خالی برای من نفرستید.",
+    "intent": "human_review",
+    "status": "human_review_required",
+    "requested_tool": null,
+    "output": {
+      "intent": "human_review",
+      "confidence": 0.98,
+      "extracted_requirements": {"contact_preference_change_requested": true},
+      "missing_fields": [],
+      "next_action": "hand_off_to_human",
+      "requested_tool": null,
+      "requires_human": true,
+      "risk_level": "high",
+      "customer_message": "متوجه شدم. درخواست شما برای بررسی و اعمال تنظیمات پیام‌های پیشنهادی ارجاع شد."
+    }
   }
 ]

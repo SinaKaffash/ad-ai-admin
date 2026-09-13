@@ -1687,7 +1687,9 @@ class SqlAlchemyConversationUnitOfWork:
                 reason = "AI_SOURCE_MESSAGE_UNAVAILABLE"
             elif source.current_revision != response.source_message_revision:
                 reason = "AI_SOURCE_REVISION_CHANGED"
-            elif not await self._published_sources_current(response.organization_id, account.id, autonomy.evidence_references, now):
+            elif not await self._published_sources_current(
+                response.organization_id, account.id, autonomy.evidence_references, now
+            ):
                 reason = "AI_PUBLISHED_SOURCE_CHANGED"
                 await self._aggregate_inbound(conversation, source, now)
             else:
@@ -1739,7 +1741,10 @@ class SqlAlchemyConversationUnitOfWork:
 
     async def _published_sources_current(self, organization_id, account_id, references, now):
         from ad_ops.domains.ai_runtime.knowledge import source_versions_current
-        return await source_versions_current(self.session, organization_id, account_id, references, now)
+
+        return await source_versions_current(
+            self.session, organization_id, account_id, references, now
+        )
 
     async def complete_dispatch(
         self, response_id: uuid.UUID, external_message_id: int, now: datetime

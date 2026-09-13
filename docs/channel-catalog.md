@@ -60,3 +60,21 @@ invalid validity, overlap, immutable publication, retired state, and revision co
 
 Slot inventory, quotation snapshots, AI recommendations, Telegram credentials, and automatic
 interpretation of eligibility/content keys are outside this milestone.
+
+## Channel packages
+
+A channel package is an explicit, ordered group of active channels belonging to one messaging
+account. Packages have normalized names and aliases for deterministic customer lookup, an
+optimistic revision, and `ACTIVE` or `RETIRED` state. They do not carry an independent price or
+discount: customer-facing totals are derived only from current published member-plan versions and
+are shown only when every member has the same plan code in one currency.
+
+Package reads are returned only when the caller has `catalog.read` for every member. Creation,
+editing, and retirement require `catalog.manage` for every current and proposed member, and this
+authorization is rechecked before idempotent replay. Availability requires `inventory.read` for
+every active member and reports only exact slot intervals common to all members; it never creates a
+hold or reservation.
+
+- `GET /v1/packages`; `POST /v1/packages`
+- `GET /v1/packages/{package_id}`; `PUT /v1/packages/{package_id}`
+- `GET /v1/packages/{package_id}/availability?starts_at=...&ends_at=...`

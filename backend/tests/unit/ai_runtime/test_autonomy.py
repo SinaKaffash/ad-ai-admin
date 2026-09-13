@@ -18,11 +18,13 @@ from ad_ops.domains.ai_runtime.decision import (
     CONVERSATIONAL_REPLIES,
     INFORMATION_UNAVAILABLE,
     INVITE_QUESTION,
+    QUESTION_HANDOFF,
     ConversationalDecision,
     DecisionIntent,
     NextAction,
     RequestedTool,
     RiskLevel,
+    safe_fallback_decision,
 )
 from ad_ops.domains.conversations.entities import ConversationMode
 from ad_ops.infrastructure.autonomy_metrics import InMemoryAutonomyMetrics
@@ -178,7 +180,13 @@ def test_exact_initial_allowlist_can_pass(value, proof) -> None:
             human=True,
         ),
         decision(DecisionIntent.SLOT_AVAILABILITY, "جایگاه ساعت ۱۲ خالی است."),
-        decision(DecisionIntent.HUMAN_REVIEW, "تبلیغ شما تأیید و منتشر شد."),
+        decision(
+            DecisionIntent.HUMAN_REVIEW,
+            "تبلیغ شما تأیید و منتشر شد.",
+            action=NextAction.HAND_OFF_TO_HUMAN,
+            risk=RiskLevel.HIGH,
+            human=True,
+        ),
         decision(DecisionIntent.ORDINARY_QUESTION, "قیمت اختصاصی شما یک میلیون تومان است."),
         decision(DecisionIntent.ORDINARY_QUESTION, "این جایگاه اکنون در دسترس است."),
         decision(
@@ -390,3 +398,46 @@ async def test_low_risk_unsupported_intent_gets_safe_clarification_instead_of_st
     assert result.allowed
     assert AutonomyReason.SAFE_CLARIFICATION_SUBSTITUTED in result.reason_codes
     assert uow.applied[0].decision.customer_message == INFORMATION_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_application_fallback_replaces_high_risk_model_output_without_bypassing_gates():
+    uow = FakeUow(context())
+    unsafe_model_decision = decision(
+        DecisionIntent.HUMAN_REVIEW,
+        "رزرو شما انجام شد.",
+        action=NextAction.HAND_OFF_TO_HUMAN,
+        risk=RiskLevel.HIGH,
+        human=True,
+    )
+
+    result = await AutonomousMessagingService(lambda: uow).review(
+        candidate(unsafe_model_decision),
+        safe_fallback=safe_fallback_decision("میخواستم برای فردا رزرو کنید برام"),
+    )
+
+    assert result.allowed
+    assert AutonomyReason.SAFE_CLARIFICATION_SUBSTITUTED in result.reason_codes
+    assert uow.applied[0].decision.customer_message == QUESTION_HANDOFF
+    assert "رزرو شما انجام شد" not in uow.applied[0].decision.customer_message
+
+
+@pytest.mark.asyncio
+async def test_application_fallback_cannot_bypass_conversation_mode():
+    uow = FakeUow(context(conversation_mode=ConversationMode.HUMAN_ACTIVE))
+
+    result = await AutonomousMessagingService(lambda: uow).review(
+        candidate(
+            decision(
+                DecisionIntent.HUMAN_REVIEW,
+                "نیازمند بررسی است.",
+                action=NextAction.HAND_OFF_TO_HUMAN,
+                risk=RiskLevel.HIGH,
+                human=True,
+            )
+        ),
+        safe_fallback=safe_fallback_decision("برای فردا رزرو کنید"),
+    )
+
+    assert not result.allowed
+    assert uow.applied[0].decision.intent is DecisionIntent.HUMAN_REVIEW

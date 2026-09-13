@@ -14,6 +14,7 @@ from ad_ops.domains.ai_runtime.context import (
 )
 from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
+    safe_fallback_decision,
 )
 from ad_ops.domains.ai_runtime.drafting import DraftDecisionService, ResponseCategory
 from ad_ops.domains.ai_runtime.knowledge import (
@@ -37,6 +38,7 @@ _DATABASE_RENDERED_FACT_KINDS = frozenset(
         "catalog_clarification",
         "catalog_summary",
         "catalog_channel_summary",
+        "catalog_package_summary",
         "slot_availability",
         "order_status",
     }
@@ -131,14 +133,20 @@ class DraftGenerationService:
                     },
                 )
             plan = self._lead.plan(draft_input.customer_message, facts)
-            plan = await self._lead.refine_ambiguous(
-                plan,
-                organization_id=draft_input.organization_id,
-                message=draft_input.customer_message,
-                provider=self._routing_provider,
-                prompts=self._routing_prompts,
-                config=self._routing_config,
+            missing_fact_fallback = (
+                not facts
+                and plan.action is LeadAction.WRITE_REPLY
+                and plan.requires_human
             )
+            if not missing_fact_fallback:
+                plan = await self._lead.refine_ambiguous(
+                    plan,
+                    organization_id=draft_input.organization_id,
+                    message=draft_input.customer_message,
+                    provider=self._routing_provider,
+                    prompts=self._routing_prompts,
+                    config=self._routing_config,
+                )
             # The lead deliberately bounds factual context; the writer receives
             # only facts selected by the tenant-scoped database reader.
             facts_for_context = tuple(
@@ -160,7 +168,9 @@ class DraftGenerationService:
                 account_persona=(
                     "You are the warm, respectful Persian sales desk for "
                     f"{draft_input.account_name}. "
-                    "Write concise, natural Persian; never claim to be a human employee."
+                    "Write concise, natural, friendly Persian and continue from the supplied "
+                    "recent dialogue without asking the customer to repeat known details; "
+                    "never claim to be a human employee."
                 ),
                 workflow_state=(
                     WorkflowFact(name="conversation_mode", value=draft_input.conversation_mode),
@@ -186,12 +196,23 @@ class DraftGenerationService:
                     ContextMessage(role=MessageRole.CUSTOMER, text=draft_input.customer_message),
                 ),
             )
-            application_decision = None
-            if database_fact is not None:
+            if missing_fact_fallback:
+                outcome = await self._decisions.decide(
+                    organization_id=draft_input.organization_id,
+                    conversation_id=draft_input.conversation_id,
+                    conversation_version=draft_input.conversation_version,
+                    context=context,
+                    application_decision=safe_fallback_decision(
+                        draft_input.customer_message
+                    ),
+                    response_category=ResponseCategory.KNOWLEDGE_HANDOFF,
+                    orchestration_plan=plan.model_dump(mode="json"),
+                    allow_safe_fallback=False,
+                )
+            elif database_fact is not None:
                 application_decision, _ = bind_published_answer(
                     FAIL_CLOSED_DECISION, (database_fact,)
                 )
-            if application_decision is not None:
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,
                     conversation_id=draft_input.conversation_id,
@@ -230,7 +251,16 @@ class DraftGenerationService:
                     decision_run_id=outcome.run_id,
                     decision=decision,
                     evidence=evidence,
-                )
+                ),
+                # This application-owned text contains no commercial fact or
+                # completed action. It may replace unusable model output, but
+                # only after the autonomy service rechecks mode, tenant state,
+                # rollout, and conversation version under its database lock.
+                safe_fallback=(
+                    safe_fallback_decision(draft_input.customer_message)
+                    if plan.action is LeadAction.WRITE_REPLY
+                    else None
+                ),
             )
             logger.info(
                 "AI reply policy reviewed",

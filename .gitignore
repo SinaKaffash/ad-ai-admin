@@ -3,6 +3,7 @@
 # Raw customer conversation export. The sanitized pattern in docs is the
 # approved implementation reference; this file must never enter version control.
 conversation_pattern1.json
+conversation[0-9]*.json
 erl_crash.dump
 .venv/
 __pycache__/

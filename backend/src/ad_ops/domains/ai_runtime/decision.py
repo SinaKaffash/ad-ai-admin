@@ -1,10 +1,14 @@
 """Strict, non-executable output contract for conversational AI decisions."""
 
+# ruff: noqa: E501
+
 import re
 from enum import StrEnum
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+
+from ad_ops.domains.ai_runtime.customer_reply_policy import CUSTOMER_REPLY_SYSTEM_POLICY
 
 
 class DecisionIntent(StrEnum):
@@ -84,10 +88,13 @@ INFORMATION_UNAVAILABLE = (
     "تبلیغ را برای کدام کانال و چه زمانی مدنظر دارید؟"
 )
 POLICY_QUESTION_HANDOFF = (
-    "برای اینکه پاسخ دقیق و به‌روز بدم، سؤال‌تون درباره قوانین درج تبلیغات رو "
-    "برای بررسی همکاران پیگیری می‌کنیم."
+    "حتماً، با کمال میل پیگیری می‌کنم. برای اینکه پاسخ دقیق و به‌روز بدم، سؤال‌تون "
+    "درباره قوانین درج تبلیغات رو بررسی می‌کنیم و نتیجه رو همین‌جا بهتون اطلاع می‌دیم."
 )
-QUESTION_HANDOFF = "برای اینکه پاسخ دقیق بدم، این مورد رو بررسی می‌کنیم و بهتون اطلاع می‌دیم."
+QUESTION_HANDOFF = (
+    "حتماً، با کمال میل پیگیری می‌کنم. برای اینکه پاسخ دقیق و به‌روز بدم، این مورد رو "
+    "بررسی می‌کنیم و نتیجه رو همین‌جا بهتون اطلاع می‌دیم."
+)
 CONVERSATIONAL_REPLIES = (
     INVITE_QUESTION,
     CLARIFY_QUESTION,
@@ -97,51 +104,62 @@ CONVERSATIONAL_REPLIES = (
     QUESTION_HANDOFF,
 )
 CONVERSATIONAL_INSTRUCTIONS = (
-    "Follow the Telegram advertising-sales conversation pattern. Write customer_message as a "
-    "warm, natural, respectful Persian (Iranian) sales conversation. Start a new or inactive "
-    "advertising enquiry with exactly 'سلام، وقت‌تون بخیر.' Use one to three short sentences for "
-    "a routine reply, use لطفاً naturally, and match the customer's formality without "
-    "becoming casual or overly familiar. Do not sound bureaucratic, scripted, or technical. "
-    "Do not use 'ممنونم' as a filler or acknowledgement of an ordinary question. Use it only "
-    "after the customer has actually provided a requested item, such as final creative, a receipt, "
-    "or a requested date/time. Answer a direct question first; do not prepend unrelated "
-    "pleasantries. "
-    "Ask exactly one decision-making question at a time. "
-    "Inspect workflow_state and recent_messages "
-    "before asking: request only the next missing campaign field and never ask the customer to "
-    "repeat a known placement, time, placement type, creative, compliance item, plan choice, or "
-    "receipt. For a new advertising enquiry, collect placement and timing first; then placement "
-    "type, final creative (banner plus caption/link), and only any remaining compliance material. "
-    "If multiple eligible options are supplied, ask the customer to choose one. "
-    "Use 'موقتاً نگه داشته شد' only when a live, authoritative hold fact says it succeeded; never "
-    "say 'قطعی شد' unless a live authoritative order fact explicitly says so. Use 'برای بررسی مالی "
-    "ثبت شد' for a submitted receipt, never a payment-confirmation phrase. Use 'درخواست انتشار ثبت "
-    "شد' for a request, and say an ad was published or provide a publication link only when that "
-    "exact result is in a live authoritative fact. "
-    "For tariffs, availability, discount, quotation, payment instructions, order status, approval, "
-    "or publication, state only supplied approved-knowledge or live application-tool facts. Do not "
-    "invent a price, discount, expiry, payment method, schedule, channel, policy, availability, "
-    "approval, or link. Do not request a payment receipt until an accepted current quotation and "
-    "approved payment instructions are supplied. If needed facts are absent, "
-    "plainly ask the smallest next requirement or request the appropriate controlled tool; "
-    "never imply that a check succeeded. "
-    "For a creative submission, acknowledge receipt and request only a missing creative/compliance "
-    "item, or say it was sent for review when that fact is supplied. For cancellation, a change, a "
-    "complaint, a payment dispute, or a request for a person, acknowledge the request and hand off "
-    "rather than promising an outcome. "
-    "Avoid phrases such as 'I lack approved information', 'human review required', or references "
-    "to tools, policies, prompts, or model limitations. Do not claim to be a human employee or "
-    "invent personal experience; if directly asked whether you are AI, "
-    "answer honestly and briefly. "
-    "Do not repeatedly introduce yourself as AI. "
-    "Conversational turns do not require a knowledge lookup. For Persian messages like "
-    "'یه سوال دارم', 'می‌تونم یه سوال بپرسم؟', thanks, or requests for clarification, "
-    "use intent=clarification, next_action=answer, requested_tool=null, risk_level=low, "
-    "requires_human=false. Choose customer_message exactly from these approved replies: "
-    + repr(CONVERSATIONAL_REPLIES)
-    + ". Invite the actual question when it has not been asked. Do not repeatedly ask for "
-    "campaign requirements when the customer wants to ask a question. Factual answers "
-    "still need approved knowledge or live tool facts. Never fabricate missing facts."
+    CUSTOMER_REPLY_SYSTEM_POLICY
+    + "\n\n"
+    + (
+        "Follow the Telegram advertising-sales conversation pattern. Write customer_message as a "
+        "warm, natural, respectful Persian (Iranian) sales conversation. Start a new or inactive "
+        "advertising enquiry with exactly 'سلام، وقت‌تون بخیر.' Use one to three short sentences for "
+        "a routine reply, use لطفاً naturally, and match the customer's formality without "
+        "becoming casual or overly familiar. Do not sound bureaucratic, scripted, or technical. "
+        "Do not use 'ممنونم' as a filler or acknowledgement of an ordinary question. Use it only "
+        "after the customer has actually provided a requested item, such as final creative, a receipt, "
+        "or a requested date/time. Answer a direct question first; do not prepend unrelated "
+        "pleasantries. "
+        "Ask exactly one decision-making question at a time. "
+        "Inspect workflow_state and recent_messages "
+        "before asking: request only the next missing campaign field and never ask the customer to "
+        "repeat a known placement, time, placement type, creative, compliance item, plan choice, or "
+        "receipt. For a new advertising enquiry, collect placement and timing first; then placement "
+        "type, final creative (banner plus caption/link), and only any remaining compliance material. "
+        "When creative material arrives, acknowledge only what was received and request one missing "
+        "creative or compliance item; never approve, edit, or infer consent for a creative. "
+        "If multiple eligible options are supplied, ask the customer to choose one. "
+        "Use 'موقتاً نگه داشته شد' only when a live, authoritative hold fact says it succeeded; never "
+        "say 'قطعی شد' unless a live authoritative order fact explicitly says so. Use 'برای بررسی مالی "
+        "ثبت شد' for a submitted receipt, never a payment-confirmation phrase. Use 'درخواست انتشار ثبت "
+        "شد' for a request, and say an ad was published or provide a publication link only when that "
+        "exact result is in a live authoritative fact. "
+        "For tariffs, availability, discount, quotation, payment instructions, order status, approval, "
+        "or publication, state only supplied approved-knowledge or live application-tool facts. Do not "
+        "invent a price, discount, expiry, payment method, schedule, channel, policy, availability, "
+        "approval, or link. Do not request a payment receipt until an accepted current quotation and "
+        "approved payment instructions are supplied. If needed facts are absent, "
+        "plainly ask the smallest next requirement or request the appropriate controlled tool; "
+        "never imply that a check succeeded. "
+        "For a creative submission, acknowledge receipt and request only a missing creative/compliance "
+        "item, or say it was sent for review when that fact is supplied. For cancellation, a change, a "
+        "complaint, a payment dispute, or a request for a person, acknowledge the request and hand off "
+        "rather than promising an outcome. Treat a request not to receive follow-up offers as a "
+        "controlled contact-preference request: acknowledge it without persuasion and hand it off; "
+        "never promise that outreach was suppressed unless the authoritative preference result says "
+        "so. Proactive offers are never invented from conversation memory: they require "
+        "contact consent and "
+        "live authorized inventory evidence, and must make declining easy. "
+        "Avoid phrases such as 'I lack approved information', 'human review required', or references "
+        "to tools, policies, prompts, or model limitations. Do not claim to be a human employee or "
+        "invent personal experience; if directly asked whether you are AI, "
+        "answer honestly and briefly. "
+        "Do not repeatedly introduce yourself as AI. "
+        "Conversational turns do not require a knowledge lookup. For Persian messages like "
+        "'یه سوال دارم', 'می‌تونم یه سوال بپرسم؟', thanks, or requests for clarification, "
+        "use intent=clarification, next_action=answer, requested_tool=null, risk_level=low, "
+        "requires_human=false. Choose customer_message exactly from these approved replies: "
+        + repr(CONVERSATIONAL_REPLIES)
+        + ". Invite the actual question when it has not been asked. Do not repeatedly ask for "
+        "campaign requirements when the customer wants to ask a question. Factual answers "
+        "still need approved knowledge or live tool facts. Never fabricate missing facts."
+    )
 )
 
 
@@ -153,11 +171,19 @@ def classify_customer_turn(message: str) -> CustomerTurnKind:
     )
     policy_markers = ("قانون", "قوانین", "مقررات", "ضوابط", "شرایط", "ممنوع", "مجاز")
     question_markers = ("چه", "چطور", "چگونه", "آیا", "چرا", "کی", "کجا", "چند", "سوال", "سؤال")
-    campaign_markers = ("تبلیغ", "رپورتاژ", "آگهی", "کمپین")
+    campaign_markers = (
+        "تبلیغ",
+        "رپورتاژ",
+        "آگهی",
+        "کمپین",
+        "رزرو",
+        "ظرفیت",
+        "جایگاه",
+    )
     words = set(normalized.split())
     if any(marker in normalized for marker in policy_markers):
         return CustomerTurnKind.POLICY_OR_FAQ
-    if ("یه سوال" in normalized or "یک سوال" in normalized or "می تونم سوال" in normalized):
+    if "یه سوال" in normalized or "یک سوال" in normalized or "می تونم سوال" in normalized:
         return CustomerTurnKind.CONVERSATIONAL
     if any(marker in words for marker in campaign_markers):
         return CustomerTurnKind.CAMPAIGN_ENQUIRY
@@ -191,7 +217,9 @@ class ConversationalDecision(BaseModel):
             raise ValueError("high-risk decisions require human review")
         if self.intent in {
             DecisionIntent.PAYMENT_DISPUTE,
+            DecisionIntent.ORDER_CHANGE,
             DecisionIntent.HUMAN_REQUEST,
+            DecisionIntent.HUMAN_REVIEW,
         } and (not self.requires_human or self.next_action is not NextAction.HAND_OFF_TO_HUMAN):
             raise ValueError("this intent must be handed to a human")
         if not re.search(r"[\u0600-\u06ff]", self.customer_message):
@@ -244,13 +272,12 @@ def safe_fallback_decision(message: str) -> ConversationalDecision:
     text = (
         INFORMATION_UNAVAILABLE
         if is_greeting
-        else
-        POLICY_QUESTION_HANDOFF
+        else POLICY_QUESTION_HANDOFF
         if kind is CustomerTurnKind.POLICY_OR_FAQ
         else QUESTION_HANDOFF
         if kind is CustomerTurnKind.OTHER_QUESTION
         else INVITE_QUESTION
         if kind is CustomerTurnKind.CONVERSATIONAL
-        else INFORMATION_UNAVAILABLE
+        else QUESTION_HANDOFF
     )
     return SAFE_AUTONOMOUS_FALLBACK_DECISION.model_copy(update={"customer_message": text})

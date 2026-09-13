@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     telegram_webhook_hmac_key: SecretStr
     telegram_api_base_url: str = "https://api.telegram.org"
     telegram_http_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
+    telegram_streaming_enabled: bool = True
+    telegram_streaming_chunk_chars: int = Field(default=120, ge=32, le=512)
+    telegram_streaming_interval_seconds: float = Field(default=0.35, ge=0.25, le=2.0)
+    telegram_streaming_max_updates: int = Field(default=12, ge=1, le=15)
     telegram_webhook_max_bytes: int = Field(default=262_144, ge=1024, le=1_048_576)
     telegram_polling_account_id: UUID | None = None
     telegram_polling_trust_env: bool = False

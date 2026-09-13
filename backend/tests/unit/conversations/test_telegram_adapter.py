@@ -1,4 +1,6 @@
+import json
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -9,7 +11,11 @@ from ad_ops.domains.conversations.entities import (
     MessageChanged,
     MessagesDeleted,
 )
-from ad_ops.infrastructure.telegram import TelegramBusinessAdapter
+from ad_ops.infrastructure.telegram import (
+    TelegramBusinessAdapter,
+    _streaming_prefixes,
+    telegram_draft_id,
+)
 from ad_ops.shared.errors import ApplicationError
 
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "telegram"
@@ -75,3 +81,89 @@ async def test_outbound_rejection_is_safe() -> None:
             )
     assert caught.value.code == "TELEGRAM_API_REJECTED"
     assert "sensitive" not in caught.value.message
+
+
+def test_streaming_prefixes_are_cumulative_natural_and_bounded() -> None:
+    text = "این یک پاسخ بلند و دوستانه برای بررسی رفتار پخش زنده تلگرام است. " * 20
+
+    prefixes = _streaming_prefixes(text, chunk_chars=32, max_updates=5)
+
+    assert 1 <= len(prefixes) <= 5
+    assert all(text.startswith(prefix) for prefix in prefixes)
+    assert list(prefixes) == sorted(prefixes, key=len)
+    assert all(not prefix.endswith(" ") for prefix in prefixes)
+    assert prefixes[-1] != text
+
+
+def test_draft_id_is_stable_nonzero_and_signed_64_bit() -> None:
+    response_id = uuid4()
+
+    first = telegram_draft_id(response_id)
+
+    assert first == telegram_draft_id(response_id)
+    assert 1 <= first < 2**63
+
+
+@pytest.mark.asyncio
+async def test_streamed_reply_uses_ephemeral_drafts_then_one_business_message() -> None:
+    requests: list[tuple[str, dict[str, object]]] = []
+    sleeps: list[float] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        requests.append((request.url.path, body))
+        if request.url.path.endswith("/sendMessageDraft"):
+            return httpx.Response(200, json={"ok": True, "result": True})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 321}})
+
+    async def sleeper(delay: float) -> None:
+        sleeps.append(delay)
+
+    text = "سلام و وقت بخیر. این پاسخ به صورت زنده نمایش داده می‌شود و سپس ثبت خواهد شد."
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = TelegramBusinessAdapter(client=client, sleeper=sleeper)
+        message_id = await adapter.send_text_streamed(
+            token="secret",
+            business_connection_id="bc_123",
+            chat_id=998877,
+            text=text,
+            draft_id=777,
+            chunk_chars=24,
+            interval_seconds=0.35,
+            max_updates=4,
+        )
+
+    assert message_id == 321
+    draft_bodies = [body for path, body in requests if path.endswith("/sendMessageDraft")]
+    final_bodies = [body for path, body in requests if path.endswith("/sendMessage")]
+    assert draft_bodies[0] == {"chat_id": 998877, "draft_id": 777, "text": ""}
+    assert all("business_connection_id" not in body for body in draft_bodies)
+    assert all(text.startswith(str(body["text"])) for body in draft_bodies[1:])
+    assert final_bodies == [
+        {"business_connection_id": "bc_123", "chat_id": 998877, "text": text}
+    ]
+    assert sleeps == [0.35] * (len(draft_bodies) - 1)
+
+
+@pytest.mark.asyncio
+async def test_draft_rejection_degrades_to_normal_final_reply() -> None:
+    paths: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/sendMessageDraft"):
+            return httpx.Response(400, json={"ok": False, "description": "unsupported"})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 654}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = TelegramBusinessAdapter(client=client)
+        message_id = await adapter.send_text_streamed(
+            token="secret",
+            business_connection_id="bc_123",
+            chat_id=998877,
+            text="پاسخ نهایی",
+            draft_id=778,
+        )
+
+    assert message_id == 654
+    assert paths == ["/botsecret/sendMessageDraft", "/botsecret/sendMessage"]

@@ -32,7 +32,7 @@ from ad_ops.infrastructure.publishing import (
     UnavailableProductionPublishingAdapter,
 )
 from ad_ops.infrastructure.secrets import EnvironmentSecretResolver
-from ad_ops.infrastructure.telegram import TelegramBusinessAdapter
+from ad_ops.infrastructure.telegram import TelegramBusinessAdapter, telegram_draft_id
 
 settings = get_settings()
 configure_logging(settings.log_level)
@@ -90,11 +90,23 @@ class _TelegramSender:
         self._secrets = EnvironmentSecretResolver()
 
     async def send(self, work: DispatchWork) -> int:
-        return await self._adapter.send_text(
-            token=self._secrets.resolve(work.token_secret_ref),
+        token = self._secrets.resolve(work.token_secret_ref)
+        if not settings.telegram_streaming_enabled:
+            return await self._adapter.send_text(
+                token=token,
+                business_connection_id=work.external_connection_id,
+                chat_id=work.external_chat_id,
+                text=work.text,
+            )
+        return await self._adapter.send_text_streamed(
+            token=token,
             business_connection_id=work.external_connection_id,
             chat_id=work.external_chat_id,
             text=work.text,
+            draft_id=telegram_draft_id(work.response_id),
+            chunk_chars=settings.telegram_streaming_chunk_chars,
+            interval_seconds=settings.telegram_streaming_interval_seconds,
+            max_updates=settings.telegram_streaming_max_updates,
         )
 
 

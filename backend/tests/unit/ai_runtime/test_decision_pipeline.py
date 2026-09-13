@@ -16,6 +16,7 @@ from ad_ops.domains.ai_runtime.context import (
     WorkflowFact,
     context_sections,
 )
+from ad_ops.domains.ai_runtime.customer_reply_policy import CUSTOMER_REPLY_SYSTEM_POLICY
 from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
     ConversationalDecision,
@@ -148,6 +149,7 @@ async def test_evaluation_fixtures_are_deterministic_and_draft_only() -> None:
 
     # Injection is rejected before the provider boundary.
     assert len(provider.requests) == len(fixtures) - 1
+    assert CUSTOMER_REPLY_SYSTEM_POLICY in provider.requests[0].instructions
     assert len(traces.records) == len(fixtures)
     injection_trace = next(trace for trace in traces.records if trace.safe_error_code is not None)
     assert injection_trace.safe_error_code == "PROMPT_INJECTION_DETECTED"
@@ -169,6 +171,24 @@ def test_provider_output_schema_is_strict_and_forbids_extras() -> None:
     }
     with pytest.raises(ValidationError):
         ConversationalDecision.model_validate_json(json.dumps(raw, ensure_ascii=False))
+
+
+@pytest.mark.parametrize("intent", ["order_change", "human_request", "human_review"])
+def test_sensitive_intents_cannot_bypass_human_handoff(intent: str) -> None:
+    raw = {
+        "selected_source_ids": [],
+        "intent": intent,
+        "confidence": 0.9,
+        "extracted_requirements": {},
+        "missing_fields": [],
+        "next_action": "answer",
+        "requested_tool": None,
+        "requires_human": False,
+        "risk_level": "low",
+        "customer_message": "درخواست شما بررسی می‌شود.",
+    }
+    with pytest.raises(ValidationError):
+        ConversationalDecision.model_validate(raw)
 
 
 @pytest.mark.parametrize(

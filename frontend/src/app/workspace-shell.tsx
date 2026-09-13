@@ -10,6 +10,7 @@ export const navItems = [
   ["/inbox", "صندوق گفتگو"],
   ["/channels", "کانال‌ها"],
   ["/plans", "طرح‌های تبلیغاتی"],
+  ["/packages", "پکیج‌ها"],
   ["/knowledge", "دانش تأییدشده"],
   ["/catalog-import", "ورود کاتالوگ تلگرام"],
   ["/sales", "فروش"],
@@ -37,7 +38,11 @@ export function useWorkspaceSession() {
     } finally { setLoading(false); }
   }, [requireLogin]);
 
-  useEffect(() => { void reload(); }, [reload]);
+  useEffect(() => {
+    // Loading is intentionally kicked off by this subscription-style mount effect.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void reload();
+  }, [reload]);
 
   async function logout() {
     const response = await fetch("/backend/v1/auth/logout", {
@@ -79,6 +84,10 @@ export function useApi<T>(url: string) {
     } catch (reason) { setError(reason instanceof Error ? reason.message : "دریافت اطلاعات ناموفق بود."); }
     finally { setLoading(false); }
   }, [url]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    // The generic data hook owns its initial network synchronization.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void load();
+  }, [load]);
   return { data, loading, error, reload: load };
 }

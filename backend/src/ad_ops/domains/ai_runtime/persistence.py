@@ -29,6 +29,7 @@ from ad_ops.domains.ai_runtime.autonomy import (
     AutonomyDisposition,
     AutonomyReviewContext,
 )
+from ad_ops.domains.ai_runtime.context import RECENT_MESSAGE_LIMIT
 from ad_ops.domains.ai_runtime.drafting import DecisionTrace
 from ad_ops.domains.ai_runtime.generation import DraftInput, PendingDraft
 from ad_ops.domains.ai_runtime.prompts import PromptVersion
@@ -412,12 +413,40 @@ class SqlAlchemyDraftInputRepository:
                         PendingAiResponseRecord.id == item.response_id,
                         PendingAiResponseRecord.organization_id == item.organization_id,
                         PendingAiResponseRecord.state == "AWAITING_POLICY",
+                        ConversationRecord.organization_id == item.organization_id,
+                        MessagingAccountRecord.organization_id == item.organization_id,
                     )
                 )
             ).one_or_none()
             if joined is None:
                 return None
             response, conversation, account = joined
+            source = (
+                await session.execute(
+                    select(MessageRecord, MessageRevisionRecord.text)
+                    .join(
+                        MessageRevisionRecord,
+                        (MessageRevisionRecord.message_id == MessageRecord.id)
+                        & (
+                            MessageRevisionRecord.revision_number
+                            == response.source_message_revision
+                        ),
+                    )
+                    .where(
+                        MessageRecord.id == response.source_message_id,
+                        MessageRecord.organization_id == item.organization_id,
+                        MessageRecord.account_id == conversation.account_id,
+                        MessageRecord.conversation_id == conversation.id,
+                        MessageRecord.platform == "TELEGRAM_BUSINESS",
+                        MessageRecord.deleted_at.is_(None),
+                    )
+                )
+            ).one_or_none()
+            if source is None:
+                return None
+            source_message, source_text = source
+            if not source_text:
+                return None
             rows = (
                 await session.execute(
                     select(MessageRecord.direction, MessageRevisionRecord.text)
@@ -427,12 +456,20 @@ class SqlAlchemyDraftInputRepository:
                         & (MessageRevisionRecord.revision_number == MessageRecord.current_revision),
                     )
                     .where(
+                        MessageRecord.organization_id == item.organization_id,
+                        MessageRecord.account_id == conversation.account_id,
                         MessageRecord.conversation_id == conversation.id,
+                        MessageRecord.id != source_message.id,
+                        MessageRecord.platform == "TELEGRAM_BUSINESS",
+                        MessageRecord.external_message_id < source_message.external_message_id,
+                        MessageRecord.direction.in_(("INBOUND", "OUTBOUND")),
                         MessageRecord.deleted_at.is_(None),
                         MessageRevisionRecord.text.is_not(None),
                     )
-                    .order_by(MessageRecord.created_at.desc())
-                    .limit(12)
+                    .order_by(
+                        MessageRecord.external_message_id.desc(),
+                    )
+                    .limit(RECENT_MESSAGE_LIMIT)
                 )
             ).all()
             chronological = tuple((row.direction, row.text) for row in reversed(rows) if row.text)
@@ -452,26 +489,21 @@ class SqlAlchemyDraftInputRepository:
                         ),
                     )
                     .where(
+                        MessageRecord.organization_id == item.organization_id,
+                        MessageRecord.account_id == conversation.account_id,
                         MessageRecord.conversation_id == conversation.id,
+                        MessageRecord.platform == "TELEGRAM_BUSINESS",
                         MessageRecord.direction == "INBOUND",
                         MessageRecord.deleted_at.is_(None),
                         MessageRevisionRecord.text.is_not(None),
                     )
-                    .order_by(MessageRecord.created_at.desc())
+                    .order_by(MessageRecord.external_message_id.desc())
                     .limit(100)
                 )
             ).all()
             customer_channel_history = tuple(
                 row.text for row in reversed(inbound_rows) if row.text
             )
-            source_text = await session.scalar(
-                select(MessageRevisionRecord.text).where(
-                    MessageRevisionRecord.message_id == response.source_message_id,
-                    MessageRevisionRecord.revision_number == response.source_message_revision,
-                )
-            )
-            if not source_text:
-                return None
             return DraftInput(
                 response_id=response.id,
                 organization_id=response.organization_id,

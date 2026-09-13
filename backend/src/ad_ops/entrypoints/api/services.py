@@ -1,9 +1,10 @@
 from dataclasses import dataclass
 
+from ad_ops.domains.catalog.importer import CatalogImportService
+from ad_ops.domains.catalog.packages import PackageService
 from ad_ops.domains.catalog.persistence import SqlAlchemyCatalogUnitOfWorkFactory
 from ad_ops.domains.catalog.service import CatalogService
 from ad_ops.domains.catalog.workspace import WorkspaceService
-from ad_ops.domains.catalog.importer import CatalogImportService
 from ad_ops.domains.conversations.persistence import SqlAlchemyConversationUnitOfWorkFactory
 from ad_ops.domains.conversations.service import InboxService, ReplyService
 from ad_ops.domains.identity.persistence import SqlAlchemyUnitOfWorkFactory
@@ -47,6 +48,7 @@ class ApiServices:
     publishing: PublishingService
     workspace: WorkspaceService | None = None
     catalog_import: CatalogImportService | None = None
+    packages: PackageService | None = None
     local_receipts: LocalReceiptStorage | None = None
 
 
@@ -110,5 +112,6 @@ def build_api_services(settings: Settings, resources: DependencyResources) -> Ap
         ),
         workspace=WorkspaceService(resources.session_factory),
         catalog_import=CatalogImportService(resources.session_factory),
+        packages=PackageService(resources.session_factory),
         local_receipts=local_receipts,
     )

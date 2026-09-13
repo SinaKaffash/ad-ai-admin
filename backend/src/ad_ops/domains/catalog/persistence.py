@@ -83,6 +83,7 @@ class ChannelRecord(Base):
     __tablename__ = "channels"
     __table_args__ = (
         UniqueConstraint("id", "organization_id"),
+        UniqueConstraint("id", "organization_id", "account_id"),
         ForeignKeyConstraint(
             ["account_id", "organization_id"],
             ["messaging_accounts.id", "messaging_accounts.organization_id"],
@@ -111,6 +112,86 @@ class ChannelRecord(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PackageRecord(Base):
+    """A deliberate, tenant-owned grouping of channels sold together."""
+
+    __tablename__ = "channel_packages"
+    __table_args__ = (
+        UniqueConstraint("id", "organization_id"),
+        UniqueConstraint("id", "organization_id", "account_id"),
+        UniqueConstraint("organization_id", "account_id", "normalized_name"),
+        ForeignKeyConstraint(
+            ["account_id", "organization_id"],
+            ["messaging_accounts.id", "messaging_accounts.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("state IN ('ACTIVE', 'RETIRED')", name="ck_package_state"),
+        Index("ix_packages_org_account", "organization_id", "account_id"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="ACTIVE")
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PackageAliasRecord(Base):
+    __tablename__ = "channel_package_aliases"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "account_id", "normalized_alias"),
+        ForeignKeyConstraint(
+            ["package_id", "organization_id", "account_id"],
+            [
+                "channel_packages.id",
+                "channel_packages.organization_id",
+                "channel_packages.account_id",
+            ],
+            ondelete="CASCADE",
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    package_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    alias: Mapped[str] = mapped_column(String(160), nullable=False)
+    normalized_alias: Mapped[str] = mapped_column(String(160), nullable=False)
+
+
+class PackageMemberRecord(Base):
+    __tablename__ = "channel_package_members"
+    __table_args__ = (
+        UniqueConstraint("package_id", "channel_id"),
+        UniqueConstraint("package_id", "position"),
+        ForeignKeyConstraint(
+            ["package_id", "organization_id", "account_id"],
+            [
+                "channel_packages.id",
+                "channel_packages.organization_id",
+                "channel_packages.account_id",
+            ],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["channel_id", "organization_id", "account_id"],
+            ["channels.id", "channels.organization_id", "channels.account_id"],
+            ondelete="RESTRICT",
+        ),
+    )
+    package_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    channel_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class AdvertisingPlanRecord(Base):

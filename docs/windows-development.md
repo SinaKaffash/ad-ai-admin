@@ -105,6 +105,10 @@ python -m ad_ops.entrypoints.cli.seed_rbac
 python -m ad_ops.entrypoints.cli.seed_local_ai --organization-slug pilot
 ```
 
+The local Windows launcher also runs this Alembic upgrade before it starts API,
+webhook, or worker processes. If it fails, resolve the migration failure before
+starting the Telegram worker; do not rely on worker retry logs to detect schema drift.
+
 For a development pilot that should send low-risk replies automatically, explicitly enable the
 account rollout after the prompt exists:
 

@@ -328,7 +328,12 @@ class AutonomousMessagingService:
         self._gate = gate or AutonomyPolicyGate()
         self._metrics = metrics or NullAutonomyMetrics()
 
-    async def review(self, candidate: AutonomyCandidate) -> AutonomyDecision:
+    async def review(
+        self,
+        candidate: AutonomyCandidate,
+        *,
+        safe_fallback: ConversationalDecision | None = None,
+    ) -> AutonomyDecision:
         async with self._uow_factory() as uow:
             context = await uow.load_review_context(
                 candidate.organization_id, candidate.response_id
@@ -344,31 +349,37 @@ class AutonomousMessagingService:
                 AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM,
                 AutonomyReason.INTENT_NOT_ALLOWLISTED,
             }
+            replacement = safe_fallback
             if (
                 not result.allowed
-                and set(result.reason_codes) <= recoverable
+                and (replacement is not None or set(result.reason_codes) <= recoverable)
             ):
                 original_reasons = result.reason_codes
-                replacement = ConversationalDecision(
-                    intent=DecisionIntent.CLARIFICATION,
-                    confidence=candidate.decision.confidence,
-                    extracted_requirements={},
-                    missing_fields=[],
-                    next_action=NextAction.ANSWER,
-                    requested_tool=None,
-                    requires_human=False,
-                    risk_level=RiskLevel.LOW,
-                    customer_message=(
-                        candidate.decision.customer_message
-                        if candidate.decision.customer_message in CONVERSATIONAL_REPLIES
-                        else INFORMATION_UNAVAILABLE
-                    ),
+                if replacement is None:
+                    replacement = ConversationalDecision(
+                        intent=DecisionIntent.CLARIFICATION,
+                        confidence=candidate.decision.confidence,
+                        extracted_requirements={},
+                        missing_fields=[],
+                        next_action=NextAction.ANSWER,
+                        requested_tool=None,
+                        requires_human=False,
+                        risk_level=RiskLevel.LOW,
+                        customer_message=(
+                            candidate.decision.customer_message
+                            if candidate.decision.customer_message in CONVERSATIONAL_REPLIES
+                            else INFORMATION_UNAVAILABLE
+                        ),
+                    )
+                replacement_candidate = candidate.model_copy(
+                    update={"decision": replacement, "evidence": ()}
                 )
-                candidate = candidate.model_copy(update={"decision": replacement, "evidence": ()})
-                result = self._gate.evaluate(candidate, context)
-                if result.allowed:
+                replacement_result = self._gate.evaluate(replacement_candidate, context)
+                if replacement_result.allowed:
+                    candidate = replacement_candidate
                     result = result.model_copy(
                         update={
+                            "disposition": replacement_result.disposition,
                             "reason_codes": (
                                 AutonomyReason.ALLOWED,
                                 AutonomyReason.SAFE_CLARIFICATION_SUBSTITUTED,

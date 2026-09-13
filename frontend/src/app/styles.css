@@ -291,6 +291,28 @@ button {
 .catalog-stats article { display: grid; gap: 5px; padding: 15px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); }
 .catalog-stats strong { font-size: 1.35rem; }
 
+.package-workspace { display: grid; gap: 24px; max-width: 980px; margin: 28px auto; }
+.package-editor, .package-list article { padding: 26px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); }
+.package-editor { display: grid; gap: 20px; }
+.package-editor h3 { margin-top: 7px; font-size: 1.3rem; }
+.package-editor > div > p:last-child, .package-list article > p { margin-top: 8px; color: var(--muted); line-height: 1.6; }
+.package-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+.package-fields label { display: grid; gap: 7px; font-weight: 700; }
+.package-fields input, .package-fields select { width: 100%; padding: 11px 12px; border: 1px solid #cbd3cd; border-radius: 9px; background: #fff; font: inherit; }
+.channel-picker { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; padding: 16px; border: 1px solid var(--line); border-radius: 10px; }
+.channel-picker legend { padding: 0 8px; font-weight: 750; }
+.channel-picker label { display: flex; align-items: center; gap: 8px; }
+.member-order { display: grid; gap: 7px; padding-right: 24px; }
+.member-order li { padding: 8px 10px; border-radius: 8px; background: var(--accent-soft); }
+.member-order li, .member-order li > span:last-child, .package-actions, .package-list article > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.member-order button, .package-actions > button:not(.primary-action), .package-list article > button { padding: 8px 11px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); cursor: pointer; font-weight: 700; }
+.package-actions { justify-content: flex-start; flex-wrap: wrap; }
+.package-actions .danger-action { background: #f8e9e6; color: #8b3528; }
+.form-message { padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); }
+.package-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.package-list article { display: grid; align-content: start; gap: 12px; }
+.package-list ol { display: grid; gap: 6px; padding-right: 22px; }
+
 .centered-page {
   display: grid;
   min-height: 100vh;

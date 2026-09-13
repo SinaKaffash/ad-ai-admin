@@ -14,6 +14,9 @@ class MessageRole(StrEnum):
     ASSISTANT = "assistant"
 
 
+RECENT_MESSAGE_LIMIT = 10
+
+
 Text = Annotated[str, Field(min_length=1, max_length=6000)]
 ShortText = Annotated[str, Field(min_length=1, max_length=500)]
 
@@ -55,7 +58,9 @@ class DecisionContext(BaseModel):
     workflow_state: tuple[WorkflowFact, ...] = Field(max_length=64)
     live_tool_facts: tuple[LiveToolFact, ...] = Field(max_length=64)
     approved_knowledge: tuple[KnowledgePassage, ...] = Field(max_length=24)
-    recent_messages: tuple[ContextMessage, ...] = Field(max_length=24)
+    # The current inbound batch is represented separately below. This section
+    # is the bounded dialogue memory immediately preceding that batch.
+    recent_messages: tuple[ContextMessage, ...] = Field(max_length=RECENT_MESSAGE_LIMIT)
     older_summary: Annotated[str, Field(max_length=4000)] | None
     customer_message_batch: tuple[ContextMessage, ...] = Field(min_length=1, max_length=20)
 

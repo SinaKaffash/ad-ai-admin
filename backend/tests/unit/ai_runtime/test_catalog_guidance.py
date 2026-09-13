@@ -2,6 +2,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
+
 from ad_ops.domains.ai_runtime.decision import FAIL_CLOSED_DECISION
 from ad_ops.domains.ai_runtime.knowledge import (
     PublishedFact,
@@ -11,15 +13,18 @@ from ad_ops.domains.ai_runtime.knowledge import (
     catalog_channel_enquiry_fact,
     catalog_channel_profile_clarification_fact,
     catalog_channel_summary_fact,
+    catalog_package_tariff_fact,
+    catalog_package_unavailable_fact,
     catalog_plan_summaries_fact,
     catalog_plan_summary_fact,
     catalog_tariff_fact,
     channel_profile_fields,
     resolve_channel_match,
     resolve_last_channel_match,
+    resolve_package_match,
 )
 from ad_ops.domains.catalog.importer import parse_catalog_workbook
-from ad_ops.domains.catalog.persistence import ChannelRecord
+from ad_ops.domains.catalog.persistence import ChannelRecord, PackageRecord
 
 
 def test_generic_tariff_guidance_is_deterministic_when_model_cannot_select_a_fact() -> None:
@@ -129,9 +134,7 @@ def test_follow_up_uses_the_most_recent_customer_channel_not_an_older_one() -> N
     second_id = uuid4()
 
     matched = resolve_last_channel_match(
-        "می‌خواهم در کانال خبرفوری تبلیغ کنم\n"
-        "تعرفه کانال زومیت را هم بفرمایید\n"
-        "چقدر ممبر دارد؟",
+        "می‌خواهم در کانال خبرفوری تبلیغ کنم\nتعرفه کانال زومیت را هم بفرمایید\nچقدر ممبر دارد؟",
         ((first_id, "خبرفوری", "khabarfori"), (second_id, "زومیت", "zoomit")),
     )
 
@@ -216,6 +219,15 @@ def test_explicit_tomorrow_request_is_still_recognized() -> None:
     assert _requested_day(message, datetime(2026, 9, 12, tzinfo=UTC)) is not None
 
 
+def test_reservation_request_is_classified_as_a_campaign_turn() -> None:
+    from ad_ops.domains.ai_runtime.decision import CustomerTurnKind, classify_customer_turn
+
+    assert (
+        classify_customer_turn("میخواستم برای فردا رزرو کنید برام")
+        is CustomerTurnKind.CAMPAIGN_ENQUIRY
+    )
+
+
 def test_named_channel_tariff_summary_is_deterministic_and_is_eligible_plan_evidence() -> None:
     channel_id = uuid4()
     fact = catalog_plan_summary_fact(
@@ -258,3 +270,107 @@ def test_multiple_named_channel_tariffs_include_every_plan_with_plan_evidence() 
     assert "پست" in decision.customer_message
     assert "بنر" in decision.customer_message
     assert evidence[0].source_versions == ("plan:first", "plan:second")
+
+
+def test_package_alias_resolves_only_one_explicit_package() -> None:
+    package = PackageRecord(
+        id=uuid4(),
+        organization_id=uuid4(),
+        account_id=uuid4(),
+        name="پکیج مشهد",
+        normalized_name="پکیج مشهد",
+    )
+    assert resolve_package_match(
+        "تعرفه مشهد را می‌فرستید؟", [package], [(package.id, "مشهد")]
+    ) == frozenset((package.id,))
+
+
+def test_package_tariff_uses_only_member_plan_prices_and_complete_totals() -> None:
+    organization_id, account_id = uuid4(), uuid4()
+    package = PackageRecord(
+        id=uuid4(),
+        organization_id=organization_id,
+        account_id=account_id,
+        name="مشهد",
+        normalized_name="مشهد",
+        revision=3,
+    )
+    first = ChannelRecord(
+        id=uuid4(),
+        organization_id=organization_id,
+        account_id=account_id,
+        name="اخبار مشهد",
+        telegram_username="mashhad_news",
+    )
+    second = ChannelRecord(
+        id=uuid4(), organization_id=organization_id, account_id=account_id, name="حوادث مشهد"
+    )
+    fact = catalog_package_tariff_fact(
+        package,
+        (
+            (first, (("SPECIAL", "ویژه", "IRR", 12_000_000, str(uuid4())),)),
+            (
+                second,
+                (
+                    ("SPECIAL", "ویژه", "IRR", 8_000_000, str(uuid4())),
+                    ("REPORT", "رپرتاژ", "IRR", 3_000_000, str(uuid4())),
+                ),
+            ),
+        ),
+    )
+    assert "2,000,000 تومان" in fact.text
+    assert "مجموع ویژه" in fact.text
+    assert "مجموع رپرتاژ" not in fact.text
+    assert f"package:{package.id}:v3" in fact.source_versions
+
+
+def test_package_tariff_omits_total_for_mixed_currencies() -> None:
+    organization_id, account_id = uuid4(), uuid4()
+    package = PackageRecord(
+        id=uuid4(),
+        organization_id=organization_id,
+        account_id=account_id,
+        name="ترکیبی",
+        normalized_name="ترکیبی",
+    )
+    channels = tuple(
+        ChannelRecord(id=uuid4(), organization_id=organization_id, account_id=account_id, name=name)
+        for name in ("اول", "دوم")
+    )
+    fact = catalog_package_tariff_fact(
+        package,
+        (
+            (channels[0], (("POST", "پست", "IRR", 10_000, str(uuid4())),)),
+            (channels[1], (("POST", "پست", "USD", 20_00, str(uuid4())),)),
+        ),
+    )
+    assert "مجموع تعرفه پکیج" not in fact.text
+
+
+def test_package_tariff_fails_closed_for_missing_member_plan_or_telegram_overflow() -> None:
+    organization_id, account_id = uuid4(), uuid4()
+    package = PackageRecord(
+        id=uuid4(),
+        organization_id=organization_id,
+        account_id=account_id,
+        name="پکیج",
+        normalized_name="پکیج",
+    )
+    channel = ChannelRecord(
+        id=uuid4(), organization_id=organization_id, account_id=account_id, name="کانال"
+    )
+    with pytest.raises(ValueError, match="published plans"):
+        catalog_package_tariff_fact(package, ((channel, ()),))
+
+    channel.name = "ک" * 4096
+    with pytest.raises(ValueError, match="Telegram"):
+        catalog_package_tariff_fact(
+            package, ((channel, (("POST", "پست", "IRR", 10_000, str(uuid4())),)),)
+        )
+
+
+def test_unconfigured_package_request_has_no_channel_price_or_history_fallback() -> None:
+    fact = catalog_package_unavailable_fact()
+    decision, _ = bind_published_answer(FAIL_CLOSED_DECISION, (fact,))
+    assert "تعرفه منتشرشده‌ای پیدا نشد" in decision.customer_message
+    assert "تومان" not in decision.customer_message

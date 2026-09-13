@@ -1,15 +1,17 @@
 """Catalog workspace HTTP endpoints; all authorization is in application services."""
 
-from typing import Annotated
+from datetime import datetime
+from typing import Annotated, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ad_ops.domains.ai_runtime.knowledge import PublishedKnowledgeReader
 from ad_ops.domains.ai_runtime.preview import PreviewInput, preview_answer
 from ad_ops.domains.ai_runtime.provider import ProviderConfig
 from ad_ops.domains.catalog.content import ContentCreate, ContentEdit, PublishCommand
+from ad_ops.domains.catalog.packages import PackageService
 from ad_ops.entrypoints.api.routers.catalog import RevisionBody
 from ad_ops.entrypoints.api.routers.identity import CurrentPrincipal, require_csrf
 from ad_ops.infrastructure.ai_provider import build_ai_provider
@@ -37,6 +39,78 @@ def importer(request: Request):
     value = request.app.state.api_services.catalog_import
     assert value is not None
     return value
+
+
+def packages(request: Request) -> PackageService:
+    value = request.app.state.api_services.packages
+    assert value is not None
+    return cast("PackageService", value)
+
+
+class PackageCreateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    account_id: UUID
+    name: str = Field(min_length=1, max_length=160)
+    aliases: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(
+        default_factory=list, max_length=20
+    )
+    channel_ids: list[UUID] = Field(min_length=1, max_length=20)
+
+
+class PackageUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected_revision: int = Field(ge=1)
+    name: str = Field(min_length=1, max_length=160)
+    aliases: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(
+        default_factory=list, max_length=20
+    )
+    channel_ids: list[UUID] = Field(default_factory=list, max_length=20)
+    retire: bool = False
+
+
+class PackageChannelResponse(BaseModel):
+    id: UUID
+    name: str
+    username: str | None
+
+
+class PackageResponse(BaseModel):
+    id: UUID
+    account_id: UUID
+    name: str
+    aliases: list[str]
+    state: str
+    revision: int
+    channels: list[PackageChannelResponse]
+
+
+class PackageListResponse(BaseModel):
+    items: list[PackageResponse]
+
+
+class PackageSlotResponse(BaseModel):
+    id: UUID
+    starts_at: datetime
+    ends_at: datetime
+
+
+class PackageAvailabilityChannelResponse(BaseModel):
+    channel_id: UUID
+    channel_name: str
+    slots: list[PackageSlotResponse]
+
+
+class CommonSlotResponse(BaseModel):
+    starts_at: datetime
+    ends_at: datetime
+
+
+class PackageAvailabilityResponse(BaseModel):
+    package_id: UUID
+    channels: list[PackageAvailabilityChannelResponse]
+    common_slots: list[CommonSlotResponse]
 
 
 @router.get("/workspace/permissions")
@@ -133,6 +207,65 @@ async def channels(
     return await service(request).read(
         "channels", principal, search=search, offset=offset, limit=limit
     )
+
+
+@router.get("/packages", response_model=PackageListResponse)
+async def package_list(
+    request: Request, principal: CurrentPrincipal, account_id: UUID | None = None
+):
+    return await packages(request).list_packages(principal, account_id)
+
+
+@router.post("/packages", status_code=201, response_model=PackageResponse)
+async def package_create(
+    body: PackageCreateBody,
+    request: Request,
+    principal: CurrentPrincipal,
+    key: Key,
+    csrf: Csrf = None,
+):
+    require_csrf(request, principal, csrf)
+    return await packages(request).create(
+        principal, body.account_id, body.name, body.aliases, body.channel_ids, key
+    )
+
+
+@router.get("/packages/{package_id}", response_model=PackageResponse)
+async def package_get(package_id: UUID, request: Request, principal: CurrentPrincipal):
+    return await packages(request).get(principal, package_id)
+
+
+@router.put("/packages/{package_id}", response_model=PackageResponse)
+async def package_update(
+    package_id: UUID,
+    body: PackageUpdateBody,
+    request: Request,
+    principal: CurrentPrincipal,
+    key: Key,
+    csrf: Csrf = None,
+):
+    require_csrf(request, principal, csrf)
+    return await packages(request).update(
+        principal,
+        package_id,
+        body.name,
+        body.aliases,
+        body.channel_ids,
+        body.expected_revision,
+        body.retire,
+        key,
+    )
+
+
+@router.get("/packages/{package_id}/availability", response_model=PackageAvailabilityResponse)
+async def package_availability(
+    package_id: UUID,
+    request: Request,
+    principal: CurrentPrincipal,
+    starts_at: datetime,
+    ends_at: datetime,
+):
+    return await packages(request).availability(principal, package_id, starts_at, ends_at)
 
 
 @router.get("/channels/{channel_id}")

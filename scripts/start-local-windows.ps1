@@ -124,6 +124,15 @@ function Start-LocalProcess {
     Write-Host "Started $Name (PID $($listenerProcess.Id)); logs: $stderr"
 }
 
+# Apply additive, versioned schema changes before any API, webhook, or worker
+# process can read the database.  This prevents a newly deployed worker from
+# repeatedly consuming Telegram work against an older schema.
+Write-Host "Applying database migrations..."
+& $python -m alembic -c (Join-Path $projectRoot "backend\alembic.ini") upgrade head
+if ($LASTEXITCODE -ne 0) {
+    throw "Database migration failed; local processes were not started."
+}
+
 function Start-LocalBackgroundProcess {
     param(
         [string]$Name,

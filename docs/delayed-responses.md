@@ -23,6 +23,14 @@ Failures return it to `PENDING` with bounded exponential backoff. Each failure i
 last permitted attempt sets the response to `FAILED` and writes a terminal failure record for
 operator visibility. Successful placeholder replies are projected into message history.
 
+After all policy and freshness checks pass, the Telegram sender previews the already-validated
+reply with `sendMessageDraft` using cumulative text and one stable draft ID per response. Updates
+are bounded and paced below Telegram's documented per-peer live-draft limits. The preview is
+ephemeral; the complete reply is persisted exactly once with the existing Business
+`sendMessage` call. A rejected, unavailable, or unsupported draft is non-fatal and falls back to
+the normal final send. Raw provider tokens are never streamed before schema, commercial-safety,
+autonomy, and freshness validation.
+
 Authorization also records `sending_started_at`. A periodic recovery task treats a send left in
 `SENDING` beyond `AD_OPS_RESPONSE_SENDING_TIMEOUT_SECONDS` as an ambiguous outcome: it marks the
 response failed, hands an AI-controlled conversation to a human, and never retries that send.
@@ -42,3 +50,7 @@ Configuration:
 - `AD_OPS_RESPONSE_RETRY_BASE_SECONDS` (default 5)
 - `AD_OPS_RESPONSE_RETRY_CAP_SECONDS` (default 300)
 - `AD_OPS_RESPONSE_SENDING_TIMEOUT_SECONDS` (default 120, range 30–900)
+- `AD_OPS_TELEGRAM_STREAMING_ENABLED` (default `true`)
+- `AD_OPS_TELEGRAM_STREAMING_CHUNK_CHARS` (default 120, range 32–512)
+- `AD_OPS_TELEGRAM_STREAMING_INTERVAL_SECONDS` (default 0.35, range 0.25–2.0)
+- `AD_OPS_TELEGRAM_STREAMING_MAX_UPDATES` (default 12, range 1–15)

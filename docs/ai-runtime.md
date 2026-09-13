@@ -27,6 +27,12 @@ only the next missing campaign field. The workflow sequence is fixed: requiremen
 offer/quotation, customer acceptance, successful temporary hold, receipt submission, finance
 review, per-channel approval, authorised publication, and verified delivery links.
 
+For a reusable system/developer instruction that expresses this behavior and
+the strict decision output contract, see
+[`telegram-business-ai-admin-system-prompt.md`](telegram-business-ai-admin-system-prompt.md).
+It is a prompt template, not a replacement for application-side authorization,
+fact rendering, validation, or pre-send checks.
+
 The model cannot advance that sequence. It may request one narrow controlled tool, while the
 application service remains responsible for validation, authorization, state transition, and
 customer-safe rendering of commercial facts. Model-authored drafts that claim receipt/payment
@@ -40,8 +46,10 @@ Provider output must contain exactly these fields: `intent`, `confidence`,
 `risk_level`, and `customer_message`. Unknown fields, coercible-but-wrong types, out-of-range
 confidence, unknown tools/actions, inconsistent tool selection, non-Persian customer text, and
 unsafe payment/receipt claims are rejected. Rejected provider output is discarded; the application
-uses a current-turn-aware, non-commercial Persian fallback only for an eligible low-risk provider
-outage, while raw provider output and exception messages are not retained. A published `POLICY` or
+uses a current-turn-aware, application-owned non-commercial Persian fallback when model output is
+unusable or cannot be autonomously sent, while raw provider output and exception messages are not
+retained. The fallback is reviewed again under the locked autonomy boundary and cannot bypass
+tenant/account switches, rollout, conversation mode, or freshness checks. A published `POLICY` or
 `FAQ` answer is rendered directly from the tenant-scoped database without consulting the model. When
 a direct question has no matching published answer, the assistant routes it for review rather than
 restarting campaign intake.
@@ -71,8 +79,16 @@ only in `live_tool_facts`; callers must obtain them from authoritative tenant-sc
 tools, never embeddings or model memory. Context assembly from production repositories remains a
 separate integration boundary and must preserve tenant scope.
 
+The `recent_messages` section contains exactly the 10 immediately preceding text messages when
+that many exist, ordered oldest to newest with customer and assistant roles preserved. The current
+inbound message is carried separately in `customer_message_batch`, so it is not duplicated. Deleted
+messages, superseded revisions, unknown-direction events, later messages, and messages from another
+tenant or conversation are excluded. This supports natural follow-ups without turning chat memory
+into a source of truth for commercial or workflow facts.
+
 For catalog questions, the runtime also retains a bounded (100-message), customer-authored channel
-reference history outside provider context. A referential question such as «چقدر ممبر دارد؟» is
+reference history outside provider context. A referential question such as «چقدر ممبر دارد؟» or a
+follow-up availability request such as «برای فردا رزرو کنید» is
 resolved only to the latest unambiguous channel name in that history, then the reply is rendered
 directly from the account-scoped imported catalog. If no channel can be resolved, the assistant
 asks for its name rather than guessing. Subscriber counts, views, links, topics, and tariffs never
@@ -99,22 +115,24 @@ explicit human requests.
 
 ## Fail-closed behavior
 
-Schema failures, unsupported claims, metadata mismatch, and prompt injection discard the provider
-result and require review. A timeout or provider error can use a fixed application-owned Persian
-clarification only when the deterministic lead has classified the turn as low-risk conversational;
-it makes no price, availability, payment, approval, reservation, or publishing claim. Autonomous
-sending still passes through the independent policy gate and is disabled by default; tenant and
-account kill switches, rollout eligibility, conversation mode, and freshness checks remain in
-force. The current milestone intentionally provides no automated tool loop or prompt administration
-endpoint.
+Schema failures, unsupported claims, metadata mismatch, low confidence, and unsafe model-requested
+human review discard the provider text. An eligible reply turn can instead send a fixed,
+application-owned Persian acknowledgement that makes no price, availability, payment, approval,
+reservation, or publishing claim. Explicit deterministic escalation does not receive this
+substitution. Autonomous sending still passes through the independent policy gate and is disabled
+by default; tenant and account kill switches, rollout eligibility, conversation mode, and freshness
+checks remain in force. The original rejection reasons remain in the autonomy audit record. The
+current milestone intentionally provides no automated tool loop or prompt administration endpoint.
 
 ## Live Telegram reply facts
 
 The worker resolves customer-facing commercial facts from PostgreSQL before a
-provider is asked to draft a reply. Published channel profiles and tariffs are
-read from the account-scoped catalog; an unambiguous named-channel request for
-`امشب`, `امروز`, or `فردا` reads unclaimed open inventory slots; and an order
-status request reads only the latest order linked to the same conversation.
+provider is asked to draft a reply. Published channel profiles and channel/package tariffs are
+read from the account-scoped catalog; an unambiguous named-channel or explicitly configured
+package request for `امشب`, `امروز`, or `فردا` reads unclaimed open inventory slots; and an order
+status request reads only the latest order linked to the same conversation. A package name must
+match its configured name or alias and is never inferred from older channel references. Package
+availability contains only exact intervals open for every active member.
 Those replies are application-rendered in the Persian sales pattern and carry
 the matching policy evidence (`get_eligible_plans`, `get_slot_availability`,
 or `lookup_status`). A model cannot replace, extend, or fabricate those facts.
