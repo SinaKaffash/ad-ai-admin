@@ -24,12 +24,16 @@ class OpenRouterProvider:
         timeout_seconds: float = 30.0,
         trust_env: bool = False,
         client: httpx.AsyncClient | None = None,
+        include_provider_routing: bool = True,
+        include_openrouter_title: bool = True,
     ) -> None:
         self._api_key = api_key
         self._endpoint = endpoint
         self._timeout = timeout_seconds
         self._trust_env = trust_env
         self._client = client
+        self._include_provider_routing = include_provider_routing
+        self._include_openrouter_title = include_openrouter_title
 
     async def complete(self, request: ProviderRequest) -> ProviderCompletion:
         sections = "\n\n".join(
@@ -64,20 +68,22 @@ class OpenRouterProvider:
                     "schema": request.output_json_schema,
                 },
             },
-            "provider": {"require_parameters": True},
         }
+        if self._include_provider_routing:
+            body["provider"] = {"require_parameters": True}
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
-            "X-OpenRouter-Title": "AI Advertising Operations Sandbox",
         }
+        if self._include_openrouter_title:
+            headers["X-OpenRouter-Title"] = "AI Advertising Operations Sandbox"
         response = await self._post(headers, body)
-        if response.status_code == 404:
+        if response.status_code in {400, 404, 422}:
             # Some free models do not advertise response_format support. Their output
             # still crosses the same strict Pydantic validation boundary downstream.
             fallback = dict(body)
             fallback.pop("response_format")
-            fallback.pop("provider")
+            fallback.pop("provider", None)
             response = await self._post(headers, fallback)
         response.raise_for_status()
         try:
@@ -121,3 +127,15 @@ class OpenRouterProvider:
             return await self._client.post(self._endpoint, headers=headers, json=body)
         async with httpx.AsyncClient(timeout=self._timeout, trust_env=self._trust_env) as client:
             return await client.post(self._endpoint, headers=headers, json=body)
+
+
+class OpenAICompatibleProvider(OpenRouterProvider):
+    """OpenAI chat-completions adapter without OpenRouter-specific fields."""
+
+    def __init__(self, api_key: str, **kwargs: object) -> None:
+        super().__init__(
+            api_key,
+            include_provider_routing=False,
+            include_openrouter_title=False,
+            **kwargs,
+        )

@@ -11,7 +11,6 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from ad_ops.domains.ai_runtime.decision import (
-    CONVERSATIONAL_REPLIES,
     INFORMATION_UNAVAILABLE,
     ConversationalDecision,
     DecisionIntent,
@@ -147,7 +146,23 @@ _FORBIDDEN_CLAIMS = re.compile(
 )
 _PRICE_CLAIMS = re.compile(r"(قیمت|هزینه|تومان|ریال)")
 _AVAILABILITY_CLAIMS = re.compile(r"(موجود|خالی|در دسترس|رزرو)")
-_COMMERCIAL_TERMS = re.compile(r"(قیمت|هزینه|تومان|ریال|موجود|خالی|رزرو|پرداخت|تأیید|انتشار)")
+_COMMERCIAL_TERMS = re.compile(
+    r"(قیمت|هزینه|تومان|ریال|تخفیف|واریز|رسید|موجود|خالی|رزرو|پرداخت|تأیید|تا[یي]ید|انتشار)"
+)
+_URL_OR_HANDLE = re.compile(r"https?://|(?:^|\s)@[A-Za-z0-9_]{4,}")
+_PAYMENT_OR_CARD_DETAIL = re.compile(r"(?<!\d)(?:\d[ -]?){8,19}(?!\d)")
+_METRIC_CLAIMS = re.compile(r"(ممبر|عضو|اعضا|سابسکرایبر|بازدید|ویو|views|نرخ|درصد|kpi)", re.I)
+_CONTROLLED_STATE_CLAIMS = re.compile(
+    r"(قطعی|تأیید|تا[یي]ید|ثبت شد|ارسال شد|انجام شد|منتشر شد|رزرو شد|نگه داشته شد)"
+)
+_UNSUPPORTED_FACT_MARKERS = re.compile(
+    r"(ساعت کاری|قانون|قوانین|شرایط|مقررات|پکیج|کانال|جایگاه|تعرفه|پلن)"
+)
+_SCRIPTED_CONVERSATIONAL_REPLIES = frozenset(
+    {
+        "حتماً، بفرمایید؛ سؤالتان چیست؟",
+    }
+)
 
 
 def rollout_bucket(organization_id: UUID, account_id: UUID, customer_id: UUID) -> int:
@@ -242,12 +257,19 @@ class AutonomyPolicyGate:
         if decision.intent is DecisionIntent.CLARIFICATION:
             return (
                 []
-                if decision.customer_message in CONVERSATIONAL_REPLIES
+                if NonCommercialConversationPolicy().allows(decision.customer_message)
                 else [AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM]
             )
-        if _FORBIDDEN_CLAIMS.search(decision.customer_message.replace("‌", " ")):
-            return [AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM]
         evidence_kinds = {item.kind for item in candidate.evidence}
+        # The evidence text is set only after selected-fact verification. It
+        # permits a grounded writer to mention a supported tariff, availability
+        # or state without reopening the deterministic-data boundary.
+        grounded = bool(candidate.evidence) and any(
+            _normalize(item.customer_safe_text) == _normalize(decision.customer_message)
+            for item in candidate.evidence
+        )
+        if _FORBIDDEN_CLAIMS.search(decision.customer_message.replace("‌", " ")) and not grounded:
+            return [AutonomyReason.UNSUPPORTED_COMMERCIAL_CLAIM]
         if _PRICE_CLAIMS.search(decision.customer_message) and (
             EvidenceKind.ELIGIBLE_PLANS not in evidence_kinds
             or decision.intent is not DecisionIntent.PLAN_EXPLANATION
@@ -275,6 +297,30 @@ class AutonomyPolicyGate:
 
 def _normalize(value: str) -> str:
     return " ".join(value.replace("‌", " ").split())
+
+
+class NonCommercialConversationPolicy:
+    """Allow natural small-talk only when it makes no business or state claim."""
+
+    def allows(self, text: str) -> bool:
+        normalized = _normalize(text)
+        if normalized in _SCRIPTED_CONVERSATIONAL_REPLIES:
+            return False
+        if not re.search(r"[\u0600-\u06ff]", normalized):
+            return False
+        if len(normalized) > 320:
+            return False
+        if _URL_OR_HANDLE.search(normalized):
+            return False
+        if _PAYMENT_OR_CARD_DETAIL.search(normalized):
+            return False
+        if _COMMERCIAL_TERMS.search(normalized):
+            return False
+        if _METRIC_CLAIMS.search(normalized):
+            return False
+        if _CONTROLLED_STATE_CLAIMS.search(normalized):
+            return False
+        return not _UNSUPPORTED_FACT_MARKERS.search(normalized)
 
 
 class AutonomyMetrics(Protocol):
@@ -350,9 +396,8 @@ class AutonomousMessagingService:
                 AutonomyReason.INTENT_NOT_ALLOWLISTED,
             }
             replacement = safe_fallback
-            if (
-                not result.allowed
-                and (replacement is not None or set(result.reason_codes) <= recoverable)
+            if not result.allowed and (
+                replacement is not None or set(result.reason_codes) <= recoverable
             ):
                 original_reasons = result.reason_codes
                 if replacement is None:
@@ -367,7 +412,9 @@ class AutonomousMessagingService:
                         risk_level=RiskLevel.LOW,
                         customer_message=(
                             candidate.decision.customer_message
-                            if candidate.decision.customer_message in CONVERSATIONAL_REPLIES
+                            if NonCommercialConversationPolicy().allows(
+                                candidate.decision.customer_message
+                            )
                             else INFORMATION_UNAVAILABLE
                         ),
                     )
@@ -384,7 +431,7 @@ class AutonomousMessagingService:
                                 AutonomyReason.ALLOWED,
                                 AutonomyReason.SAFE_CLARIFICATION_SUBSTITUTED,
                                 *original_reasons,
-                            )
+                            ),
                         }
                     )
             await uow.apply_autonomy_decision(candidate, result)

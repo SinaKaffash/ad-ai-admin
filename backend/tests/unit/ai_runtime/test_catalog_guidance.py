@@ -4,7 +4,13 @@ from uuid import uuid4
 
 import pytest
 
-from ad_ops.domains.ai_runtime.decision import FAIL_CLOSED_DECISION
+from ad_ops.domains.ai_runtime.decision import (
+    FAIL_CLOSED_DECISION,
+    ConversationalDecision,
+    DecisionIntent,
+    NextAction,
+    RiskLevel,
+)
 from ad_ops.domains.ai_runtime.knowledge import (
     PublishedFact,
     _has_availability_request,
@@ -68,6 +74,62 @@ def test_live_slot_and_order_facts_are_rendered_without_model_authorship() -> No
     assert slot_evidence[0].kind.value == "slot_availability"
     assert order_decision.intent.value == "order_status"
     assert order_evidence[0].kind.value == "order_status"
+
+
+def test_grounded_writer_may_paraphrase_a_tariff_without_altering_its_facts() -> None:
+    fact = PublishedFact(
+        "plan:one",
+        uuid4(),
+        "تعرفه کانال",
+        "تعرفه جایگاه ویژه خبرفوری 7,450,000 تومان است.",
+        "plan",
+    )
+    decision = ConversationalDecision(
+        selected_source_ids=[fact.id],
+        intent=DecisionIntent.PLAN_EXPLANATION,
+        confidence=0.96,
+        extracted_requirements={},
+        missing_fields=[],
+        next_action=NextAction.ANSWER,
+        requested_tool=None,
+        requires_human=False,
+        risk_level=RiskLevel.LOW,
+        customer_message="برای جایگاه ویژه خبرفوری، تعرفه 7,450,000 تومان هست.",
+    )
+
+    bound, evidence = bind_published_answer(decision, (fact,), allow_application_render=False)
+
+    assert bound == decision
+    assert evidence[0].customer_safe_text == decision.customer_message
+
+
+@pytest.mark.parametrize(
+    "reply",
+    (
+        "تعرفه جایگاه ویژه خبرفوری 6,900,000 تومان است.",
+        "برای شما با تخفیف ویژه 7,450,000 تومان حساب می‌کنیم.",
+        "پرداخت شما تأیید شد.",
+    ),
+)
+def test_grounded_writer_cannot_invent_or_upgrade_a_commercial_claim(reply: str) -> None:
+    fact = PublishedFact(
+        "plan:one",
+        uuid4(),
+        "تعرفه کانال",
+        "تعرفه جایگاه ویژه خبرفوری 7,450,000 تومان است.",
+        "plan",
+    )
+    decision = ConversationalDecision(
+        selected_source_ids=[fact.id], intent=DecisionIntent.PLAN_EXPLANATION,
+        confidence=0.96, extracted_requirements={}, missing_fields=[],
+        next_action=NextAction.ANSWER, requested_tool=None, requires_human=False,
+        risk_level=RiskLevel.LOW, customer_message=reply,
+    )
+
+    bound, evidence = bind_published_answer(decision, (fact,), allow_application_render=False)
+
+    assert bound == FAIL_CLOSED_DECISION
+    assert evidence == ()
 
 
 def test_generic_tariff_requests_campaign_goal_without_catalog_inventory() -> None:

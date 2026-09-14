@@ -13,12 +13,8 @@ from ad_ops.domains.ai_runtime.decision import (
     RiskLevel,
 )
 
-PATTERN_GUIDE = (
-    Path(__file__).parents[4] / "docs" / "telegram-advertising-conversation-pattern.md"
-)
-SYSTEM_PROMPT = (
-    Path(__file__).parents[4] / "docs" / "telegram-business-ai-admin-system-prompt.md"
-)
+PATTERN_GUIDE = Path(__file__).parents[4] / "docs" / "telegram-advertising-conversation-pattern.md"
+SYSTEM_PROMPT = Path(__file__).parents[4] / "docs" / "telegram-business-ai-admin-system-prompt.md"
 
 
 def test_customer_tone_policy_is_warm_without_impersonating_a_human() -> None:
@@ -35,9 +31,13 @@ def test_customer_tone_policy_is_warm_without_impersonating_a_human() -> None:
     assert "Do not use 'ممنونم' as a filler" in CONVERSATIONAL_INSTRUCTIONS
     assert "controlled contact-preference request" in CONVERSATIONAL_INSTRUCTIONS
     assert "live authorized inventory evidence" in CONVERSATIONAL_INSTRUCTIONS
+    assert "Write the reply naturally in your own words" in CONVERSATIONAL_INSTRUCTIONS
+    canned_instruction = "Choose customer_message exactly from these approved replies"
+    assert canned_instruction not in CONVERSATIONAL_INSTRUCTIONS
     assert "اطلاعات تأییدشده" not in INFORMATION_UNAVAILABLE
-    assert "با کمال میل راهنمایی‌تون می‌کنم" in INFORMATION_UNAVAILABLE
-    assert INFORMATION_UNAVAILABLE.startswith("سلام، وقت‌تون بخیر.")
+    assert "پیامتون رو دیدم" in INFORMATION_UNAVAILABLE
+    assert "دقیقاً چه موردی مدنظرتونه" in INFORMATION_UNAVAILABLE
+    assert "حتماً، بفرمایید؛ سؤالتان چیست؟" not in INFORMATION_UNAVAILABLE
     assert "همکاران ما هم بررسی می‌کنند" not in INFORMATION_UNAVAILABLE
 
 

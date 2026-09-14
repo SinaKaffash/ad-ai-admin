@@ -40,7 +40,8 @@ audited so an operator can reconcile the platform before deciding whether anothe
 `IntentDelayPolicy` accepts an intent category, message tempo, complexity, organization timezone,
 and optional weekly working hours. Times are stored in UTC and evaluated with IANA timezone rules;
 organizations default to `Asia/Tehran`. No business-hours schedule is invented when one is absent.
-This milestone deliberately uses a fixed Persian acknowledgement template and does not call an LLM.
+The response engine sends only text that has already passed schema validation, evidence binding,
+the non-commercial conversation policy where applicable, and the autonomy gate.
 
 Configuration:
 

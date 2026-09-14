@@ -43,6 +43,7 @@ class DraftStatus(StrEnum):
 
 class ResponseCategory(StrEnum):
     MODEL_REPLY = "model_reply"
+    GROUNDED_REPLY = "grounded_reply"
     PUBLISHED_ANSWER = "published_answer"
     KNOWLEDGE_HANDOFF = "knowledge_handoff"
     SAFE_FALLBACK = "safe_fallback"
@@ -168,7 +169,7 @@ class DraftDecisionService:
                     "When approved_knowledge contains an answer, select exactly one "
                     "matching passage_id in selected_source_ids. Select only supplied IDs. "
                     "Do not guess channel or source. "
-                    "The application renders factual answers from the chosen source. "
+                    "Write the factual answer naturally using only the selected source. "
                     "Use an empty list if no source answers the question or the channel is "
                     "ambiguous."
                 ),
@@ -197,6 +198,8 @@ class DraftDecisionService:
                     )
                     selection_mechanism = completion.mechanism
                     decision = _validate_completion(completion)
+                    if decision.selected_source_ids:
+                        category = ResponseCategory.GROUNDED_REPLY
                 except (ValidationError, ValueError) as exc:
                     error_code = _safe_error_code(exc)
                     error_type = type(exc).__name__[:80]
@@ -300,9 +303,9 @@ def _validate_business_safety(
 ) -> None:
     """Reject customer-facing claims that this draft-only boundary cannot authorize.
 
-    Published catalog text is rendered later by ``bind_published_answer`` and
-    controlled workflow messages are rendered from their service result.  A
-    provider draft therefore has no authority to state these completed states.
+    A provider response without a selected authoritative source has no
+    authority to make controlled commercial claims. Grounded replies are
+    checked later by ``bind_published_answer`` against their selected fact.
     """
     normalized = decision.customer_message.replace("‌", " ")
     if re.search(r"(پرداخت|رسید|واریز).{0,24}(تأیید|تا[یي]ید) شد", normalized):
@@ -319,7 +322,8 @@ def _validate_completion(completion: ProviderCompletion) -> ConversationalDecisi
     """Reject schema-valid but commercially unsafe model output before accepting it."""
 
     candidate = ConversationalDecision.model_validate_json(completion.output_json)
-    _validate_business_safety(candidate)
+    if not candidate.selected_source_ids:
+        _validate_business_safety(candidate)
     try:
         _validate_reply_action(candidate)
     except ValueError:

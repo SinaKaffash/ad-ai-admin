@@ -20,6 +20,9 @@ from ad_ops.domains.ai_runtime.customer_reply_policy import CUSTOMER_REPLY_SYSTE
 from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
     ConversationalDecision,
+    CustomerTurnKind,
+    classify_customer_turn,
+    safe_fallback_decision,
 )
 from ad_ops.domains.ai_runtime.drafting import (
     DecisionTrace,
@@ -82,6 +85,29 @@ def test_trusted_knowledge_uuid_metadata_does_not_trigger_card_data_detection() 
     context = DecisionContext.model_validate(values)
 
     assert context.approved_knowledge[0].passage_id.startswith("plan:")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "سلام خوبی؟",
+        "سلام خوبی دوست عزیز",
+        "خوبید؟",
+        "شما خوب هستین؟",
+        "جواب نمیدید؟",
+        "شما خوب هستین؟\nجواب نمیدید؟",
+    ],
+)
+def test_wellbeing_greetings_are_low_risk_conversation(message: str) -> None:
+    assert classify_customer_turn(message) is CustomerTurnKind.CONVERSATIONAL
+    fallback = safe_fallback_decision(message)
+    assert fallback.requires_human is False
+    assert fallback.risk_level.value == "low"
+    assert "در خدمتم" in fallback.customer_message
+    if "جواب" in message:
+        assert "پیام‌تون رو دیدم" in fallback.customer_message
+    else:
+        assert "احوال‌پرسی" in fallback.customer_message
 
 
 def registry(organization_id: UUID) -> ImmutablePromptRegistry:
@@ -250,7 +276,7 @@ async def test_malformed_output_and_provider_timeout_require_human_review() -> N
 @pytest.mark.asyncio
 async def test_low_risk_conversation_uses_a_pattern_safe_fallback_after_provider_timeout() -> None:
     organization_id = uuid4()
-    context = make_context("سلام")
+    context = make_context("سلام وقتتون بخیر باشه")
     traces = TraceSink()
     outcome = await DraftDecisionService(
         DeterministicFakeProvider({}, failure=TimeoutError()),
@@ -267,10 +293,34 @@ async def test_low_risk_conversation_uses_a_pattern_safe_fallback_after_provider
 
     assert outcome.status is DraftStatus.READY_FOR_REVIEW
     assert outcome.decision.customer_message.startswith("سلام، وقت‌تون بخیر.")
-    assert "کدام کانال" in outcome.decision.customer_message
+    assert "چطور می‌تونم راهنمایی‌تون کنم" in outcome.decision.customer_message
+    assert outcome.decision.customer_message != "حتماً، بفرمایید؛ سؤالتان چیست؟"
     assert outcome.mechanism == "application_safe_fallback"
     assert traces.records[0].response_category is ResponseCategory.SAFE_FALLBACK
     assert traces.records[0].safe_error_code == "AI_PROVIDER_TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_question_invitation_timeout_fallback_is_natural_not_campaign_intake() -> None:
+    organization_id = uuid4()
+    context = make_context("یه سوال دارم")
+    traces = TraceSink()
+    outcome = await DraftDecisionService(
+        DeterministicFakeProvider({}, failure=TimeoutError()),
+        registry(organization_id),
+        traces,
+        ProviderConfig(provider="fake", model="v1", config_version="cfg"),
+    ).decide(
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=1,
+        context=context,
+        allow_safe_fallback=True,
+    )
+
+    assert outcome.status is DraftStatus.READY_FOR_REVIEW
+    assert outcome.decision.customer_message == "حتماً، با کمال میل. بفرمایید؛ گوش می‌دم."
+    assert "کدام کانال" not in outcome.decision.customer_message
 
 
 @pytest.mark.asyncio

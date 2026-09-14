@@ -777,6 +777,18 @@ def _bind_fact(
     # compared before autonomy receives a trusted evidence object.
     if not _reply_is_supported_by_fact(decision.customer_message, fact.text):
         return FAIL_CLOSED_DECISION, ()
+    # The evidence kind, rather than an occasionally imperfect model label,
+    # determines the low-risk intent presented to the autonomy gate.
+    intent = (
+        DecisionIntent.SLOT_AVAILABILITY
+        if fact.kind == "slot_availability"
+        else DecisionIntent.ORDER_STATUS
+        if fact.kind == "order_status"
+        else DecisionIntent.PLAN_EXPLANATION
+        if fact.kind in {"plan", "catalog_summary", "catalog_package_summary"}
+        else DecisionIntent.ORDINARY_QUESTION
+    )
+    decision = decision.model_copy(update={"intent": intent})
     evidence = fact.evidence().model_copy(update={"customer_safe_text": decision.customer_message})
     return decision, (evidence,)
 
@@ -808,7 +820,7 @@ def _legacy_render_fact(
 
 
 def _reply_is_supported_by_fact(reply: str, fact_text: str) -> bool:
-    """Require all price-like numbers and URLs in a reply to exist in its fact packet."""
+    """Accept a natural paraphrase only when hard claims match its fact packet."""
     import re
 
     def tokens(value: str) -> set[str]:
@@ -817,7 +829,28 @@ def _reply_is_supported_by_fact(reply: str, fact_text: str) -> bool:
 
     reply_tokens = tokens(reply)
     fact_tokens = tokens(fact_text)
-    return reply_tokens <= fact_tokens
+    if not reply_tokens <= fact_tokens:
+        return False
+
+    # These claims have operational consequences. A writer may vary its Persian
+    # wording, but cannot introduce a kind of claim absent from the one packet
+    # it selected (for example, turn a receipt submission into a confirmation).
+    normalized_reply = reply.replace("ي", "ی").replace("ك", "ک").replace("‌", " ")
+    normalized_fact = fact_text.replace("ي", "ی").replace("ك", "ک").replace("‌", " ")
+    claim_patterns = {
+        "payment_confirmed": r"(پرداخت|رسید|واریز).{0,24}(تأیید|تایید|موفق|قطعی).{0,12}شد",
+        "hold_confirmed": r"(رزرو|نگه ?داشتن|هولد).{0,24}(تأیید|تایید|قطعی).{0,12}شد",
+        "publication_complete": r"(تبلیغ|آگهی).{0,24}(منتشر|اجرا).{0,12}شد",
+        "approval_complete": r"(تأیید|تایید).{0,24}(مدیر|کانال|انتشار).{0,12}شد",
+        "availability": r"(موجود|خالی|در دسترس|ظرفیت)",
+        "price": r"(قیمت|هزینه|تعرفه|تومان|ریال)",
+        "discount": r"(تخفیف)",
+    }
+    return all(
+        not re.search(pattern, normalized_reply)
+        or bool(re.search(pattern, normalized_fact))
+        for pattern in claim_patterns.values()
+    )
 
 
 def resolve_package_match(

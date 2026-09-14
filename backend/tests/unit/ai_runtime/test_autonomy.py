@@ -12,10 +12,10 @@ from ad_ops.domains.ai_runtime.autonomy import (
     AutonomyReason,
     AutonomyReviewContext,
     EvidenceKind,
+    NonCommercialConversationPolicy,
     ToolEvidence,
 )
 from ad_ops.domains.ai_runtime.decision import (
-    CONVERSATIONAL_REPLIES,
     INFORMATION_UNAVAILABLE,
     INVITE_QUESTION,
     QUESTION_HANDOFF,
@@ -289,12 +289,49 @@ async def test_service_persists_decision_and_records_bounded_metrics() -> None:
     assert snapshot["autonomy.cost_minor_units.total"] == 3
 
 
-@pytest.mark.parametrize("text", CONVERSATIONAL_REPLIES)
-def test_conversational_replies_need_no_factual_evidence(text) -> None:
+@pytest.mark.parametrize(
+    "text",
+    [
+        "سلام، وقت شما هم بخیر. در خدمتم، بفرمایید چطور می‌تونم راهنمایی‌تون کنم؟",
+        "حتماً، بفرمایید چه سؤالی دارید تا دقیق راهنمایی‌تون کنم.",
+        "خواهش می‌کنم، خوشحال می‌شم کمک کنم.",
+    ],
+)
+def test_natural_conversational_replies_need_no_factual_evidence(text) -> None:
     result = AutonomyPolicyGate().evaluate(
         candidate(decision(DecisionIntent.CLARIFICATION, text)), context(), now=NOW
     )
     assert result.allowed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "قیمت اختصاصی شما یک میلیون تومان است.",
+        "این جایگاه برای فردا خالی است.",
+        "کانال خبرفوری ۱۲۰۰۰۰ عضو دارد.",
+        "لینک اجرا: https://t.me/example/1",
+        "پرداخت شما ثبت شد.",
+    ],
+)
+def test_non_commercial_conversation_policy_blocks_factual_or_controlled_claims(text) -> None:
+    assert not NonCommercialConversationPolicy().allows(text)
+    result = AutonomyPolicyGate().evaluate(
+        candidate(decision(DecisionIntent.CLARIFICATION, text)), context(), now=NOW
+    )
+    assert result.disposition is not AutonomyDisposition.AUTO_SEND
+
+
+@pytest.mark.asyncio
+async def test_old_canned_question_invitation_is_substituted_before_send() -> None:
+    uow = FakeUow(context())
+    original = candidate(decision(DecisionIntent.CLARIFICATION, "حتماً، بفرمایید؛ سؤالتان چیست؟"))
+
+    result = await AutonomousMessagingService(lambda: uow).review(original)
+
+    assert result.allowed
+    assert AutonomyReason.SAFE_CLARIFICATION_SUBSTITUTED in result.reason_codes
+    assert uow.applied[0].decision.customer_message == INFORMATION_UNAVAILABLE
 
 
 @pytest.mark.asyncio
@@ -307,9 +344,8 @@ async def test_missing_facts_produce_safe_reply_without_sending_unverified_answe
     assert AutonomyReason.SAFE_CLARIFICATION_SUBSTITUTED in result.reason_codes
     assert AutonomyReason.TOOL_EVIDENCE_MISSING in result.reason_codes
     sent = uow.applied[0]
-    assert sent.decision.customer_message == (
-        INVITE_QUESTION if text == INVITE_QUESTION else INFORMATION_UNAVAILABLE
-    )
+    expected = text if text == INVITE_QUESTION else INFORMATION_UNAVAILABLE
+    assert sent.decision.customer_message == expected
     assert sent.decision_run_id == original.decision_run_id
     assert original.decision.customer_message == text
     assert sent.evidence == ()

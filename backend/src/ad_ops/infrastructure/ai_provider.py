@@ -6,7 +6,7 @@ from ad_ops.domains.ai_runtime.provider import AIProvider, ProviderConfig
 from ad_ops.infrastructure.config import Settings
 from ad_ops.infrastructure.failover import FailoverProvider
 from ad_ops.infrastructure.ollama import OllamaProvider
-from ad_ops.infrastructure.openrouter import OpenRouterProvider
+from ad_ops.infrastructure.openrouter import OpenAICompatibleProvider, OpenRouterProvider
 from ad_ops.infrastructure.secrets import EnvironmentSecretResolver
 from ad_ops.shared.errors import ApplicationError
 
@@ -22,8 +22,30 @@ def build_ai_provider(
             timeout_seconds=settings.ai_http_timeout_seconds,
             trust_env=settings.ai_trust_env,
         )
-    if settings.ai_provider == "openrouter":
+    if settings.ai_provider in {"openai_compatible", "openrouter"}:
         attempts: list[tuple[AIProvider, ProviderConfig]] = []
+        if settings.ai_provider == "openai_compatible":
+            try:
+                secret = EnvironmentSecretResolver().resolve(settings.ai_primary_api_key_secret_ref)
+            except ApplicationError as exc:
+                if exc.code != "SECRET_UNAVAILABLE":
+                    raise
+                logger.warning(
+                    "Primary AI credential unavailable; continuing with configured fallbacks",
+                    extra={"fields": {"error_code": exc.code, "provider": "openai_compatible"}},
+                )
+            else:
+                attempts.append(
+                    (
+                        OpenAICompatibleProvider(
+                            secret,
+                            endpoint=settings.ai_primary_chat_completions_url,
+                            timeout_seconds=settings.ai_http_timeout_seconds,
+                            trust_env=settings.ai_trust_env,
+                        ),
+                        _config("openai_compatible", settings.ai_primary_model),
+                    )
+                )
         try:
             secret = EnvironmentSecretResolver().resolve(settings.ai_api_key_secret_ref)
         except ApplicationError as exc:
@@ -56,6 +78,7 @@ def build_ai_provider(
         return FailoverProvider(
             attempts,
             openrouter_attempt_timeout_seconds=settings.ai_openrouter_attempt_timeout_seconds,
+            primary_attempt_timeout_seconds=settings.ai_primary_attempt_timeout_seconds,
         )
     raise ValueError("AI provider is disabled")
 

@@ -142,6 +142,8 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
             customer_model = (
                 settings.customer_openrouter_model_priority[0]
                 if settings.ai_provider == "openrouter"
+                else settings.ai_primary_model
+                if settings.ai_provider == "openai_compatible"
                 else settings.customer_model
             )
             decisions = DraftDecisionService(
@@ -171,6 +173,8 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
                     model=(
                         settings.routing_openrouter_model_priority[0]
                         if settings.ai_provider == "openrouter"
+                        else settings.ai_primary_model
+                        if settings.ai_provider == "openai_compatible"
                         else settings.ai_routing_model
                     ),
                     config_version=f"{settings.ai_provider}-routing-v1",

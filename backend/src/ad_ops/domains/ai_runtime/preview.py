@@ -52,7 +52,7 @@ async def preview_answer(sessions, provider, config: ProviderConfig, principal, 
         + (
             "\nSelect exactly one matching passage_id in selected_source_ids when a supplied "
             "source answers the question. Select only supplied IDs; use [] when no answer or "
-            "the channel is ambiguous. Application renders factual answers."
+            "the channel is ambiguous. Phrase a selected source naturally without adding facts."
         ),
         sections=(
             PromptSection(

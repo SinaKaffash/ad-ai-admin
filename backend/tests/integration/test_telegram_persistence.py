@@ -289,7 +289,7 @@ async def test_interrupted_send_is_failed_closed_and_handed_to_human(postgres_me
     "model_intent,model_text",
     [
         ("greeting", "سلام، خوش آمدید."),
-        ("clarification", "حتماً، بفرمایید؛ سؤالتان چیست؟"),
+        ("clarification", "حتماً، در خدمتم. بفرمایید چه سؤالی دارید تا دقیق راهنمایی‌تون کنم."),
         ("ordinary_question", "ساعت کاری ما ۹ تا ۱۷ است."),
     ],
 )

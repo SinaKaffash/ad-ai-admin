@@ -9,7 +9,7 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["development", "test", "production"]
-AiProvider = Literal["disabled", "openrouter", "ollama"]
+AiProvider = Literal["disabled", "openai_compatible", "openrouter", "ollama"]
 TaskBackend = Literal["local", "rabbitmq"]
 ObjectStorageBackend = Literal["local", "s3"]
 
@@ -64,9 +64,7 @@ class Settings(BaseSettings):
     telegram_polling_webhook_secret_ref: str = "env:TELEGRAM_WEBHOOK_SECRET_SANDBOX"
     ai_provider: AiProvider = "disabled"
     ai_model: str = "google/gemma-4-31b-it:free"
-    ai_openrouter_models: str = (
-        "google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free"
-    )
+    ai_openrouter_models: str = "google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free"
     ai_fallback_model: str = "qwen3.5:9b"
     # The lead uses this economical tier only for ambiguous routing.  The
     # customer tier is used for every outbound AI message.
@@ -80,6 +78,12 @@ class Settings(BaseSettings):
     ai_routing_max_output_tokens: int = Field(default=192, ge=64, le=1024)
     ai_customer_max_output_tokens: int = Field(default=640, ge=128, le=2048)
     ai_api_key_secret_ref: str = "env:OPENROUTER_API_KEY"
+    # Primary OpenAI-compatible endpoint. This is the complete chat-completions
+    # URL so an operator can point it at either an IP address or a domain.
+    ai_primary_chat_completions_url: str = "http://127.0.0.1:8002/v1/chat/completions"
+    ai_primary_model: str = "deepseek-v4-flash"
+    ai_primary_api_key_secret_ref: str = "env:PRIMARY_LLM_API_KEY"
+    ai_primary_attempt_timeout_seconds: float = Field(default=45.0, gt=0, le=120)
     ai_trust_env: bool = False
     ollama_base_url: str = "http://127.0.0.1:11434"
     # Free-tier OpenRouter models may queue before generating. Keep each attempt bounded while
@@ -136,7 +140,7 @@ class Settings(BaseSettings):
             raise ValueError("s3_endpoint_url must be an absolute HTTP(S) URL")
         return value.rstrip("/")
 
-    @field_validator("ollama_base_url", "public_api_base_url")
+    @field_validator("ollama_base_url", "public_api_base_url", "ai_primary_chat_completions_url")
     @classmethod
     def validate_ollama_base_url(cls, value: str) -> str:
         parsed = urlparse(value)
@@ -144,7 +148,7 @@ class Settings(BaseSettings):
             raise ValueError("service base URLs must be absolute HTTP(S) URLs")
         return value.rstrip("/")
 
-    @field_validator("ai_model", "ai_fallback_model", "ai_routing_model")
+    @field_validator("ai_model", "ai_fallback_model", "ai_routing_model", "ai_primary_model")
     @classmethod
     def validate_ai_model(cls, value: str) -> str:
         normalized = value.strip()
@@ -213,6 +217,7 @@ class Settings(BaseSettings):
 
     @field_validator(
         "ai_api_key_secret_ref",
+        "ai_primary_api_key_secret_ref",
         "telegram_polling_token_secret_ref",
         "telegram_polling_webhook_secret_ref",
     )
@@ -235,6 +240,8 @@ class Settings(BaseSettings):
             raise ValueError("publication retry base cannot exceed retry cap")
         if self.ai_openrouter_attempt_timeout_seconds > self.ai_http_timeout_seconds:
             raise ValueError("OpenRouter attempt timeout cannot exceed AI HTTP timeout")
+        if self.ai_primary_attempt_timeout_seconds > self.ai_http_timeout_seconds:
+            raise ValueError("primary AI attempt timeout cannot exceed AI HTTP timeout")
         if self.environment != "production":
             return self
         if self.object_storage_backend != "s3":

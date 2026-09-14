@@ -7,10 +7,16 @@ channel profile, tariff, catalog clarification, availability result, or order st
 directly from tenant-scoped PostgreSQL facts; it does not wait for, or permit alteration by, a
 model. Other customer-facing replies use a separate Persian-writing model, and the lead uses its
 low-cost model tier only for ambiguity. A provider outage on a deterministic low-risk
-conversational turn may use an application-owned non-commercial Persian fallback; unsafe output,
-prompt injection, unsupported commercial claims, and ambiguous turns become human-review drafts.
+conversational turn may use an application-owned, context-aware, non-commercial Persian fallback;
+unsafe output, prompt injection, unsupported commercial claims, and ambiguous turns become
+human-review drafts.
 Configure `AD_OPS_AI_ROUTING_MODEL` and `AD_OPS_AI_CUSTOMER_MODEL` for Ollama, or the matching
 role-specific `*_OPENROUTER_MODELS` priority lists for OpenRouter, independently to control cost.
+
+For a configurable OpenAI-compatible primary, set `AD_OPS_AI_PROVIDER=openai_compatible`,
+`AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL` to the full `/v1/chat/completions` URL (IP address or
+domain), `AD_OPS_AI_PRIMARY_MODEL`, and an `env:` key reference. Each request attempts that
+endpoint first, then the configured OpenRouter model list, then local Ollama.
 
 The AI runtime accepts an allowlisted `DecisionContext` and returns a strict
 `ConversationalDecision`. It has no sender dependency and never executes a requested tool. Every
@@ -48,8 +54,10 @@ confidence, unknown tools/actions, inconsistent tool selection, non-Persian cust
 unsafe payment/receipt claims are rejected. Rejected provider output is discarded; the application
 uses a current-turn-aware, application-owned non-commercial Persian fallback when model output is
 unusable or cannot be autonomously sent, while raw provider output and exception messages are not
-retained. The fallback is reviewed again under the locked autonomy boundary and cannot bypass
-tenant/account switches, rollout, conversation mode, or freshness checks. A published `POLICY` or
+retained. Natural clarification replies are allowed by a deterministic non-commercial text policy,
+not by an exact canned-response list. The fallback is reviewed again under the locked autonomy
+boundary and cannot bypass tenant/account switches, rollout, conversation mode, or freshness
+checks. A published `POLICY` or
 `FAQ` answer is rendered directly from the tenant-scoped database without consulting the model. When
 a direct question has no matching published answer, the assistant routes it for review rather than
 restarting campaign intake.
@@ -116,13 +124,14 @@ explicit human requests.
 ## Fail-closed behavior
 
 Schema failures, unsupported claims, metadata mismatch, low confidence, and unsafe model-requested
-human review discard the provider text. An eligible reply turn can instead send a fixed,
-application-owned Persian acknowledgement that makes no price, availability, payment, approval,
-reservation, or publishing claim. Explicit deterministic escalation does not receive this
-substitution. Autonomous sending still passes through the independent policy gate and is disabled
-by default; tenant and account kill switches, rollout eligibility, conversation mode, and freshness
-checks remain in force. The original rejection reasons remain in the autonomy audit record. The
-current milestone intentionally provides no automated tool loop or prompt administration endpoint.
+human review discard the provider text. An eligible low-risk conversational turn can instead send
+an application-owned Persian acknowledgement selected from the current message shape, making no
+price, availability, payment, approval, reservation, publication, link, metric, or unsupported
+business claim. Explicit deterministic escalation does not receive this substitution. Autonomous
+sending still passes through the independent policy gate and is disabled by default; tenant and
+account kill switches, rollout eligibility, conversation mode, and freshness checks remain in
+force. The original rejection reasons remain in the autonomy audit record. The current milestone
+intentionally provides no automated tool loop or prompt administration endpoint.
 
 ## Live Telegram reply facts
 

@@ -238,7 +238,10 @@ AD_OPS_TASK_BACKEND=local
 AD_OPS_OBJECT_STORAGE_BACKEND=local
 AD_OPS_LOCAL_STORAGE_PATH=.local/storage
 AD_OPS_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
-AD_OPS_AI_PROVIDER=openrouter
+AD_OPS_AI_PROVIDER=openai_compatible
+AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL=http://127.0.0.1:8002/v1/chat/completions
+AD_OPS_AI_PRIMARY_MODEL=deepseek-v4-flash
+AD_OPS_AI_PRIMARY_API_KEY_SECRET_REF=env:PRIMARY_LLM_API_KEY
 AD_OPS_AI_OPENROUTER_MODELS=nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free
 AD_OPS_AI_FALLBACK_MODEL=qwen3.5:9b
 # Optional: separate ordered OpenRouter lists for the ambiguity router and customer writer.
@@ -320,13 +323,16 @@ describes that account-side flow.
 ```
 
 Set `AD_OPS_TASK_BACKEND=local`, `AD_OPS_OBJECT_STORAGE_BACKEND=local`, and
-`AD_OPS_AI_PROVIDER=openrouter` in `.env`. Set `OPENROUTER_API_KEY` locally, then edit the
+`AD_OPS_AI_PROVIDER=openai_compatible` in `.env`. Set `PRIMARY_LLM_API_KEY` locally and point
+`AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL` at the complete OpenAI-compatible endpoint (an IP or
+domain); set `AD_OPS_AI_PRIMARY_MODEL` to any model that endpoint serves. Then set
+`OPENROUTER_API_KEY` locally and edit the
 comma-separated `AD_OPS_AI_OPENROUTER_MODELS` ordered list: any valid OpenRouter model ID can
 be added, removed, or reordered, and its first entry is always tried first. Each API model is
 tried once; timeouts, provider restrictions, invalid responses, and schema/safety rejections
 advance to the next entry. Restart the local worker after changing the list. Install the
 `AD_OPS_AI_FALLBACK_MODEL` (default `qwen3.5:9b`) in Ollama. It is used only after every
-OpenRouter model has failed. The startup script starts `ollama serve` when port 11434 is not already listening,
+primary endpoint and every OpenRouter model have failed. The startup script starts `ollama serve` when port 11434 is not already listening,
 as well as the native worker, API, and dashboard.
 
 To use different OpenRouter priorities for the small ambiguity router and the customer-facing

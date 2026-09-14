@@ -15,6 +15,7 @@ from ad_ops.domains.ai_runtime.context import (
 from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
     safe_fallback_decision,
+    unknown_fact_handoff_decision,
 )
 from ad_ops.domains.ai_runtime.drafting import DraftDecisionService, ResponseCategory
 from ad_ops.domains.ai_runtime.knowledge import (
@@ -29,22 +30,23 @@ from ad_ops.domains.ai_runtime.provider import AIProvider, ProviderConfig
 logger = logging.getLogger(__name__)
 
 
-# These facts are rendered from current tenant-scoped database records, with
-# their exact source versions carried through the autonomy and dispatch gates.
-# Do not send them through a generative model: a model can be slow, omit one of
-# several requested channels, or replace a factual answer with a generic reply.
-_DATABASE_RENDERED_FACT_KINDS = frozenset(
+# Tariffs are commercial facts, not prose that needs model authorship.  A
+# selected catalog summary is already tenant-scoped, versioned and formatted
+# for the customer; rendering it directly avoids a provider timeout or a
+# rejected paraphrase turning a valid price enquiry into a generic greeting.
+# Other factual replies can continue through the grounded-writer path.
+_DIRECT_CATALOG_TARIFF_FACT_KINDS = frozenset(
     {
-        "catalog_clarification",
+        "plan",
         "catalog_summary",
-        "catalog_channel_summary",
         "catalog_package_summary",
-        "slot_availability",
-        "order_status",
     }
 )
 
 
+# Facts are read from current tenant-scoped database records and passed as a
+# bounded packet to the writer. Its natural-language response is then bound
+# back to exactly one selected source before the autonomy and dispatch gates.
 @dataclass(frozen=True, slots=True)
 class PendingDraft:
     response_id: UUID
@@ -134,9 +136,7 @@ class DraftGenerationService:
                 )
             plan = self._lead.plan(draft_input.customer_message, facts)
             missing_fact_fallback = (
-                not facts
-                and plan.action is LeadAction.WRITE_REPLY
-                and plan.requires_human
+                not facts and plan.action is LeadAction.WRITE_REPLY and plan.requires_human
             )
             if not missing_fact_fallback:
                 plan = await self._lead.refine_ambiguous(
@@ -149,14 +149,12 @@ class DraftGenerationService:
                 )
             # The lead deliberately bounds factual context; the writer receives
             # only facts selected by the tenant-scoped database reader.
-            facts_for_context = tuple(
-                fact for fact in facts if fact.id in plan.approved_fact_ids
-            )
-            database_fact = next(
+            facts_for_context = tuple(fact for fact in facts if fact.id in plan.approved_fact_ids)
+            tariff_fact = next(
                 (
                     fact
                     for fact in facts_for_context
-                    if fact.kind in _DATABASE_RENDERED_FACT_KINDS
+                    if fact.kind in _DIRECT_CATALOG_TARIFF_FACT_KINDS
                 ),
                 None,
             )
@@ -202,16 +200,19 @@ class DraftGenerationService:
                     conversation_id=draft_input.conversation_id,
                     conversation_version=draft_input.conversation_version,
                     context=context,
-                    application_decision=safe_fallback_decision(
+                    application_decision=unknown_fact_handoff_decision(
                         draft_input.customer_message
                     ),
                     response_category=ResponseCategory.KNOWLEDGE_HANDOFF,
                     orchestration_plan=plan.model_dump(mode="json"),
                     allow_safe_fallback=False,
                 )
-            elif database_fact is not None:
+            elif tariff_fact is not None:
+                # The catalog reader constructed this exact response from the
+                # current published plan versions.  Do not ask an LLM to
+                # repeat, select, or paraphrase a commercial amount.
                 application_decision, _ = bind_published_answer(
-                    FAIL_CLOSED_DECISION, (database_fact,)
+                    FAIL_CLOSED_DECISION, (tariff_fact,)
                 )
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,
@@ -236,6 +237,9 @@ class DraftGenerationService:
                         and plan.turn_kind.value == "conversational"
                     ),
                 )
+            # Facts remain application-authoritative, but the customer writer
+            # composes their wording.  Binding below verifies its selected
+            # packet before evidence can unlock an autonomous send.
             decision, evidence = bind_published_answer(
                 outcome.decision, facts_for_context, allow_application_render=False
             )
@@ -258,7 +262,11 @@ class DraftGenerationService:
                 # rollout, and conversation version under its database lock.
                 safe_fallback=(
                     safe_fallback_decision(draft_input.customer_message)
-                    if plan.action is LeadAction.WRITE_REPLY
+                    if (
+                        plan.action is LeadAction.WRITE_REPLY
+                        and plan.turn_kind.value == "conversational"
+                        and not facts_for_context
+                    )
                     else None
                 ),
             )

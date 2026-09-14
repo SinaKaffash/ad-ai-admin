@@ -154,7 +154,54 @@ async def test_greeting_does_not_retrigger_a_tariff_from_prior_customer_context(
 
 
 @pytest.mark.asyncio
-async def test_catalog_profile_answer_bypasses_the_model_and_is_preserved_verbatim() -> None:
+async def test_wellbeing_greeting_uses_customer_model_not_human_review_fallback() -> None:
+    response_id = uuid4()
+    organization_id = uuid4()
+    greeting = "شما خوب هستین؟\nجواب نمیدید؟"
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=4,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=(("INBOUND", greeting),),
+        customer_message=greeting,
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+    )
+    knowledge = SimpleNamespace(retrieve=AsyncMock(return_value=()))
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=FAIL_CLOSED_DECISION,
+                provider="test",
+                model="test",
+                mechanism="test",
+            )
+        )
+    )
+    autonomy = SimpleNamespace(review=AsyncMock())
+
+    service = DraftGenerationService(repository, decisions, autonomy, knowledge=knowledge)
+
+    assert await service.generate_awaiting() == (response_id,)
+    kwargs = decisions.decide.await_args.kwargs
+    assert "application_decision" not in kwargs
+    assert kwargs["allow_safe_fallback"] is True
+    assert kwargs["context"].workflow_state[2].value is False
+    safe_fallback = autonomy.review.await_args.kwargs["safe_fallback"]
+    assert safe_fallback is not None
+    assert safe_fallback.requires_human is False
+    assert "پیام‌تون رو دیدم" in safe_fallback.customer_message
+
+
+@pytest.mark.asyncio
+async def test_catalog_profile_answer_reaches_customer_model_for_grounded_wording() -> None:
     response_id = uuid4()
     organization_id = uuid4()
     answer = "اطلاعات منتشرشده کانال:\n«خبرفوری»:\n• تعداد اعضا: 1,234,567"
@@ -203,10 +250,61 @@ async def test_catalog_profile_answer_bypasses_the_model_and_is_preserved_verbat
     service = DraftGenerationService(repository, decisions, autonomy, knowledge=knowledge)
 
     assert await service.generate_awaiting() == (response_id,)
-    application_decision = decisions.decide.await_args.kwargs["application_decision"]
-    assert application_decision.customer_message == answer
-    assert application_decision.selected_source_ids == ["catalog:channel-profile"]
-    assert decisions.decide.await_args.kwargs["response_category"].value == "published_answer"
+    kwargs = decisions.decide.await_args.kwargs
+    assert "application_decision" not in kwargs
+    assert kwargs["context"].approved_knowledge[0].passage_id == "catalog:channel-profile"
+    assert kwargs["context"].approved_knowledge[0].content == answer
+    assert autonomy.review.await_args.kwargs["safe_fallback"] is None
+
+
+@pytest.mark.asyncio
+async def test_catalog_tariff_is_rendered_from_the_published_fact_without_model_authorship() -> (
+    None
+):
+    response_id = uuid4()
+    organization_id = uuid4()
+    tariff = "تعرفه‌های منتشرشده برای تبلیغ در کانال «اخبارفوری»:\n• پست ویژه: ۱۲,۰۰۰,۰۰۰ تومان"
+    fact = PublishedFact(
+        "catalog:channel:tariffs",
+        uuid4(),
+        "تعرفه‌های اخبارفوری",
+        tariff,
+        "catalog_summary",
+        ("plan:published:v4",),
+    )
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=5,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=(("INBOUND", "تعرفه کانال اخبارفوری چقدر هستش؟"),),
+        customer_message="تعرفه کانال اخبارفوری چقدر هستش؟",
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+    )
+    knowledge = SimpleNamespace(retrieve=AsyncMock(return_value=(fact,)))
+    application_decision = SimpleNamespace(
+        run_id=uuid4(),
+        decision=FAIL_CLOSED_DECISION,
+        provider="application",
+        model="published-catalog-v1",
+        mechanism="published_catalog_tariff",
+    )
+    decisions = SimpleNamespace(decide=AsyncMock(return_value=application_decision))
+    autonomy = SimpleNamespace(review=AsyncMock())
+
+    service = DraftGenerationService(repository, decisions, autonomy, knowledge=knowledge)
+
+    assert await service.generate_awaiting() == (response_id,)
+    kwargs = decisions.decide.await_args.kwargs
+    assert kwargs["application_decision"].customer_message == tariff
+    assert kwargs["response_category"].value == "published_answer"
+    assert kwargs["allow_safe_fallback"] is False
 
 
 @pytest.mark.asyncio
@@ -309,7 +407,7 @@ async def test_unmatched_policy_question_uses_immediate_application_fallback() -
     assert application_decision.customer_message
     assert decisions.decide.await_args.kwargs["response_category"].value == "knowledge_handoff"
     assert decisions.decide.await_args.kwargs["context"].workflow_state[2].value is True
-    fallback = autonomy.review.await_args.kwargs["safe_fallback"]
-    assert fallback.customer_message
-    assert not fallback.requires_human
-    assert fallback.risk_level.value == "low"
+    handoff = application_decision
+    assert handoff.requires_human
+    assert "سؤال‌تون درباره قوانین درج تبلیغات" in handoff.customer_message
+    assert autonomy.review.await_args.kwargs["safe_fallback"] is None

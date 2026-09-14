@@ -78,14 +78,23 @@ _SENSITIVE_RESPONSE_PATTERNS = (
     re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{20,}\b"),
 )
 
-# Application-approved conversational text makes no claims about business facts
-# or completed workflows. Models select a reply; they do not authorize actions.
-INVITE_QUESTION = "حتماً، بفرمایید؛ سؤالتان چیست؟"
-CLARIFY_QUESTION = "لطفاً کمی بیشتر توضیح بدهید تا منظورتان را بهتر متوجه شوم."
-THANK_YOU_REPLY = "خواهش می‌کنم. اگر سؤال دیگری دارید، بفرمایید."
+# Application-owned conversational text makes no claims about business facts
+# or completed workflows. It is used only when the provider is unavailable or
+# unusable for a low-risk conversational turn.
+GREETING_REPLY = "سلام، وقت‌تون بخیر. خوشحالم پیام دادید؛ بفرمایید چطور می‌تونم راهنمایی‌تون کنم؟"
+WELLBEING_REPLY = (
+    "سلام، وقت‌تون بخیر. ممنون از احوال‌پرسی‌تون؛ امیدوارم شما هم خوب باشید. "
+    "در خدمتم، بفرمایید چطور می‌تونم کمک کنم؟"
+)
+WAITING_REPLY = (
+    "بله، پیام‌تون رو دیدم؛ عذر می‌خوام اگر منتظر موندید. "
+    "ممنون از احوال‌پرسی‌تون، در خدمتم بفرمایید چطور می‌تونم کمک کنم؟"
+)
+INVITE_QUESTION = "حتماً، با کمال میل. بفرمایید؛ گوش می‌دم."
+CLARIFY_QUESTION = "با کمال میل؛ فقط کمی بیشتر توضیح بدید تا دقیق‌تر راهنمایی‌تون کنم."
+THANK_YOU_REPLY = "خواهش می‌کنم، خوشحال می‌شم کمک کنم."
 INFORMATION_UNAVAILABLE = (
-    "سلام، وقت‌تون بخیر. با کمال میل راهنمایی‌تون می‌کنم؛ لطفاً بفرمایید "
-    "تبلیغ را برای کدام کانال و چه زمانی مدنظر دارید؟"
+    "حتماً، پیامتون رو دیدم. بفرمایید دقیقاً چه موردی مدنظرتونه تا بهتر راهنمایی‌تون کنم."
 )
 POLICY_QUESTION_HANDOFF = (
     "حتماً، با کمال میل پیگیری می‌کنم. برای اینکه پاسخ دقیق و به‌روز بدم، سؤال‌تون "
@@ -96,6 +105,9 @@ QUESTION_HANDOFF = (
     "بررسی می‌کنیم و نتیجه رو همین‌جا بهتون اطلاع می‌دیم."
 )
 CONVERSATIONAL_REPLIES = (
+    GREETING_REPLY,
+    WELLBEING_REPLY,
+    WAITING_REPLY,
     INVITE_QUESTION,
     CLARIFY_QUESTION,
     THANK_YOU_REPLY,
@@ -152,11 +164,14 @@ CONVERSATIONAL_INSTRUCTIONS = (
         "answer honestly and briefly. "
         "Do not repeatedly introduce yourself as AI. "
         "Conversational turns do not require a knowledge lookup. For Persian messages like "
-        "'یه سوال دارم', 'می‌تونم یه سوال بپرسم؟', thanks, or requests for clarification, "
+        "'شما خوب هستین؟', 'جواب نمیدید؟', 'یه سوال دارم', "
+        "'می‌تونم یه سوال بپرسم؟', thanks, or requests for clarification, "
         "use intent=clarification, next_action=answer, requested_tool=null, risk_level=low, "
-        "requires_human=false. Choose customer_message exactly from these approved replies: "
-        + repr(CONVERSATIONAL_REPLIES)
-        + ". Invite the actual question when it has not been asked. Do not repeatedly ask for "
+        "requires_human=false. Write the reply naturally in your own words, grounded in the "
+        "latest turn and recent dialogue. Invite the actual question when it has not been asked. "
+        "A safe conversational reply may greet, acknowledge, or clarify, but it must not contain "
+        "prices, availability, payment, approval, reservation, publication, links, metrics, or "
+        "any business fact not supplied in approved evidence. Do not repeatedly ask for "
         "campaign requirements when the customer wants to ask a question. Factual answers "
         "still need approved knowledge or live tool facts. Never fabricate missing facts."
     )
@@ -183,6 +198,40 @@ def classify_customer_turn(message: str) -> CustomerTurnKind:
     words = set(normalized.split())
     if any(marker in normalized for marker in policy_markers):
         return CustomerTurnKind.POLICY_OR_FAQ
+    greeting_words = {"سلام", "درود", "وقت", "بخیر"}
+    wellbeing_words = {
+        "خوبی",
+        "خوبید",
+        "خوبین",
+        "چطوری",
+        "چطورید",
+        "احوال",
+        "حالتون",
+    }
+    wellbeing_context_words = {"شما", "خودتون", "هستین", "هستید", "هستی", "حال", "احوال"}
+    waiting_reply_markers = (
+        "جواب نمیدید",
+        "جواب نمی دید",
+        "جواب نمی‌دید",
+        "پاسخ نمیدید",
+        "پاسخ نمی دید",
+        "پاسخ نمی‌دید",
+        "کسی نیست",
+        "آنلاین هستید",
+        "آنلاین هستین",
+        "حضور دارید",
+    )
+    if words and (
+        normalized in {"سلام", "درود", "وقت بخیر", "سلام وقت بخیر", "سلام وقتتون بخیر"}
+        or any(marker in normalized for marker in waiting_reply_markers)
+        or (
+            ("سلام" in words or "درود" in words or greeting_words.issubset(words))
+            and (not words.isdisjoint(wellbeing_words) or len(words) <= 5)
+        )
+        or ("خوب" in words and not words.isdisjoint(wellbeing_context_words) and len(words) <= 8)
+        or (not words.isdisjoint(wellbeing_words) and len(words) <= 4)
+    ):
+        return CustomerTurnKind.CONVERSATIONAL
     if "یه سوال" in normalized or "یک سوال" in normalized or "می تونم سوال" in normalized:
         return CustomerTurnKind.CONVERSATIONAL
     if any(marker in words for marker in campaign_markers):
@@ -268,10 +317,56 @@ def safe_fallback_decision(message: str) -> ConversationalDecision:
     normalized = " ".join(
         re.sub(r"[^\w\s]", " ", message.replace("ي", "ی").replace("ك", "ک")).lower().split()
     )
-    is_greeting = normalized in {"سلام", "سلام وقت بخیر", "وقت بخیر", "درود"}
+    is_greeting = normalized in {
+        "سلام",
+        "سلام وقت بخیر",
+        "سلام وقتتون بخیر",
+        "سلام وقتتون بخیر باشه",
+        "وقت بخیر",
+        "درود",
+    }
+    words = set(normalized.split())
+    wellbeing_words = {"خوبی", "خوبید", "خوبین", "چطوری", "چطورید", "احوال", "حالتون"}
+    wellbeing_context_words = {"شما", "خودتون", "هستین", "هستید", "هستی", "حال", "احوال"}
+    waiting_reply_markers = (
+        "جواب نمیدید",
+        "جواب نمی دید",
+        "جواب نمی‌دید",
+        "پاسخ نمیدید",
+        "پاسخ نمی دید",
+        "پاسخ نمی‌دید",
+        "کسی نیست",
+    )
+    asks_wellbeing = (
+        not words.isdisjoint(wellbeing_words)
+        or ("خوب" in words and not words.isdisjoint(wellbeing_context_words))
+    ) and len(words) <= 8
+    waiting_for_reply = any(marker in normalized for marker in waiting_reply_markers)
+    asks_to_ask = any(
+        phrase in normalized
+        for phrase in (
+            "یه سوال",
+            "یک سوال",
+            "یه سؤال",
+            "یک سؤال",
+            "می تونم سوال",
+            "می تونم سؤال",
+            "سوال دارم",
+            "سؤال دارم",
+        )
+    )
+    is_thanks = normalized in {"ممنون", "مرسی", "تشکر", "ممنونم", "سپاس", "خیلی ممنون"}
     text = (
-        INFORMATION_UNAVAILABLE
+        WAITING_REPLY
+        if waiting_for_reply
+        else WELLBEING_REPLY
+        if asks_wellbeing
+        else GREETING_REPLY
         if is_greeting
+        else INVITE_QUESTION
+        if asks_to_ask
+        else THANK_YOU_REPLY
+        if is_thanks
         else POLICY_QUESTION_HANDOFF
         if kind is CustomerTurnKind.POLICY_OR_FAQ
         else QUESTION_HANDOFF
@@ -281,3 +376,21 @@ def safe_fallback_decision(message: str) -> ConversationalDecision:
         else QUESTION_HANDOFF
     )
     return SAFE_AUTONOMOUS_FALLBACK_DECISION.model_copy(update={"customer_message": text})
+
+
+def unknown_fact_handoff_decision(message: str) -> ConversationalDecision:
+    """Friendly review-only reply for a question with no authoritative answer."""
+
+    kind = classify_customer_turn(message)
+    text = POLICY_QUESTION_HANDOFF if kind is CustomerTurnKind.POLICY_OR_FAQ else QUESTION_HANDOFF
+    return ConversationalDecision(
+        intent=DecisionIntent.HUMAN_REVIEW,
+        confidence=1.0,
+        extracted_requirements={},
+        missing_fields=[],
+        next_action=NextAction.HAND_OFF_TO_HUMAN,
+        requested_tool=None,
+        requires_human=True,
+        risk_level=RiskLevel.HIGH,
+        customer_message=text,
+    )

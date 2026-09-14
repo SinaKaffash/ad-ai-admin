@@ -5,7 +5,11 @@ import pytest
 
 from ad_ops.domains.ai_runtime.context import PromptSection
 from ad_ops.domains.ai_runtime.provider import ProviderConfig, ProviderRequest
-from ad_ops.infrastructure.openrouter import OpenRouterProvider, OpenRouterResponseError
+from ad_ops.infrastructure.openrouter import (
+    OpenAICompatibleProvider,
+    OpenRouterProvider,
+    OpenRouterResponseError,
+)
 
 
 @pytest.mark.asyncio
@@ -78,6 +82,42 @@ async def test_openrouter_provider_bypasses_environment_proxies_by_default(
     provider = OpenRouterProvider("test-key")
     await provider._post({"Authorization": "Bearer test-key"}, {})
     assert captured["trust_env"] is False
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_provider_uses_configured_endpoint_without_openrouter_fields() -> (
+    None
+):
+    captured: dict[str, object] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = dict(request.headers)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"answer":"ok"}'}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatibleProvider(
+            "test-key",
+            endpoint="http://llm.example:8002/v1/chat/completions",
+            client=client,
+        )
+        await provider.complete(
+            ProviderRequest(
+                prompt_version="1",
+                instructions="Return JSON.",
+                sections=(PromptSection(name="customer_message_batch", content_json="[]"),),
+                output_json_schema={"type": "object"},
+                config=ProviderConfig(
+                    provider="openai_compatible", model="any-provider-model", config_version="v1"
+                ),
+            )
+        )
+
+    assert captured["url"] == "http://llm.example:8002/v1/chat/completions"
+    assert captured["headers"]["authorization"] == "Bearer test-key"
+    assert captured["body"]["model"] == "any-provider-model"
+    assert "provider" not in captured["body"]
 
 
 @pytest.mark.asyncio
