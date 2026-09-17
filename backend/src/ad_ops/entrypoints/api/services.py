@@ -97,6 +97,12 @@ def build_api_services(settings: Settings, resources: DependencyResources) -> Ap
             TelegramBusinessAdapter(
                 api_base_url=settings.telegram_api_base_url,
                 timeout_seconds=settings.telegram_http_timeout_seconds,
+                trust_env=settings.telegram_http_trust_env,
+                proxy_url=(
+                    settings.telegram_http_proxy_url.get_secret_value()
+                    if settings.telegram_http_proxy_url is not None
+                    else None
+                ),
             ),
             EnvironmentSecretResolver(),
         ),

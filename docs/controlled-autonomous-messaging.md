@@ -31,14 +31,16 @@ The only autonomous intents in policy version `autonomy-v2` are:
 - an approved FAQ answer;
 - collection of missing campaign requirements;
 - explanation of plans returned by the eligible-plans service;
+- slot availability returned by the inventory service;
 - receipt-received acknowledgment (never receipt or payment validation);
 - read-only order status.
 
 FAQ, plan, receipt, and status messages must exactly match customer-safe text emitted by the
 corresponding application service. This prevents the model from adding an unsupported price,
-availability, payment, or approval claim. Slot availability itself is not allowlisted. Discounts,
-payment decisions/disputes, approvals, custom pricing, holds, publication, and all unknown intents
-remain draft-only or human-reviewed.
+availability, payment, or approval claim. Slot availability may be sent only when its exact
+customer-safe text is backed by current inventory-service evidence. Discounts, payment
+decisions/disputes, approvals, custom pricing, holds, publication, and all unknown intents remain
+draft-only or human-reviewed.
 
 Conversational turns such as «یه سوال دارم» use `intent=clarification`, `next_action=answer`
 and no tool. This intent accepts only the application-owned texts in `CONVERSATIONAL_REPLIES`;

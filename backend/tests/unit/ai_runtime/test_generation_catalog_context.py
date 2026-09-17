@@ -4,7 +4,10 @@ from uuid import uuid4
 
 import pytest
 
-from ad_ops.domains.ai_runtime.decision import FAIL_CLOSED_DECISION
+from ad_ops.domains.ai_runtime.decision import (
+    FAIL_CLOSED_DECISION,
+    campaign_time_clarification_decision,
+)
 from ad_ops.domains.ai_runtime.generation import (
     DraftGenerationService,
     DraftInput,
@@ -364,6 +367,52 @@ async def test_published_policy_answer_is_passed_to_the_customer_model() -> None
     assert "application_decision" not in decisions.decide.await_args.kwargs
     assert decisions.decide.await_args.kwargs["context"].approved_knowledge[0].content == answer
     assert knowledge.retrieve.await_args.args[2] == draft.customer_message
+
+
+@pytest.mark.asyncio
+async def test_tomorrow_channel_follow_up_uses_zero_token_application_guidance() -> None:
+    response_id = uuid4()
+    organization_id = uuid4()
+    customer_message = "فردا میخوام بره"
+    recent_messages = (("INBOUND", "برای کانال اخبار مشهد میخوام"),)
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=7,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=recent_messages,
+        customer_message=customer_message,
+    )
+    guidance = campaign_time_clarification_decision(customer_message, recent_messages)
+    assert guidance is not None
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+    )
+    knowledge = SimpleNamespace(retrieve=AsyncMock(return_value=()))
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=guidance,
+                provider="application",
+                model="guidance-v1",
+                mechanism="application_guidance",
+            )
+        )
+    )
+    autonomy = SimpleNamespace(review=AsyncMock())
+
+    service = DraftGenerationService(repository, decisions, autonomy, knowledge=knowledge)
+
+    assert await service.generate_awaiting() == (response_id,)
+    kwargs = decisions.decide.await_args.kwargs
+    assert kwargs["application_decision"] == guidance
+    assert kwargs["response_category"].value == "application_guidance"
+    assert kwargs["allow_safe_fallback"] is False
 
 
 @pytest.mark.asyncio

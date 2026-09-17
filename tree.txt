@@ -1,0 +1,336 @@
+﻿ai-ad-admin/
+├── backend
+│   ├── backend
+│   ├── migrations
+│   │   ├── versions
+│   │   │   ├── 0001_foundation.py
+│   │   │   ├── 0002_identity_rbac.py
+│   │   │   ├── 0003_channel_catalog.py
+│   │   │   ├── 0004_slot_inventory.py
+│   │   │   ├── 0005_telegram_business_messaging.py
+│   │   │   ├── 0006_unified_inbox.py
+│   │   │   ├── 0007_durable_response_engine.py
+│   │   │   ├── 0008_commercial_workflow.py
+│   │   │   ├── 0009_structured_ai_runtime.py
+│   │   │   ├── 0010_resumable_ai_workflow.py
+│   │   │   ├── 0011_controlled_autonomous_messaging.py
+│   │   │   ├── 0012_transactional_publishing.py
+│   │   │   ├── 0013_production_readiness_fixes.py
+│   │   │   ├── 0014_catalog_workspace.py
+│   │   │   ├── 0015_telegram_catalog_import.py
+│   │   │   ├── 0016_ai_response_categories.py
+│   │   │   ├── 0017_llm_first_orchestration.py
+│   │   │   └── 0018_channel_packages.py
+│   │   ├── env.py
+│   │   ├── README
+│   │   └── script.py.mako
+│   ├── src
+│   │   └── ad_ops
+│   │       ├── domains
+│   │       │   ├── accounts
+│   │       │   │   └── __init__.py
+│   │       │   ├── advertisements
+│   │       │   │   ├── __init__.py
+│   │       │   │   └── persistence.py
+│   │       │   ├── ai_runtime
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── aggregation.py
+│   │       │   │   ├── autonomy.py
+│   │       │   │   ├── context.py
+│   │       │   │   ├── customer_reply_policy.py
+│   │       │   │   ├── decision.py
+│   │       │   │   ├── drafting.py
+│   │       │   │   ├── entities.py
+│   │       │   │   ├── generation.py
+│   │       │   │   ├── knowledge.py
+│   │       │   │   ├── orchestration.py
+│   │       │   │   ├── persistence.py
+│   │       │   │   ├── policy.py
+│   │       │   │   ├── ports.py
+│   │       │   │   ├── preview.py
+│   │       │   │   ├── prompts.py
+│   │       │   │   ├── provider.py
+│   │       │   │   ├── service.py
+│   │       │   │   ├── tools.py
+│   │       │   │   └── workflow.py
+│   │       │   ├── audit
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── entities.py
+│   │       │   │   └── persistence.py
+│   │       │   ├── catalog
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── content.py
+│   │       │   │   ├── content_persistence.py
+│   │       │   │   ├── entities.py
+│   │       │   │   ├── importer.py
+│   │       │   │   ├── packages.py
+│   │       │   │   ├── persistence.py
+│   │       │   │   ├── ports.py
+│   │       │   │   ├── rules.py
+│   │       │   │   ├── service.py
+│   │       │   │   ├── workspace.py
+│   │       │   │   └── workspace_persistence.py
+│   │       │   ├── channels
+│   │       │   │   └── __init__.py
+│   │       │   ├── conversations
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── entities.py
+│   │       │   │   ├── persistence.py
+│   │       │   │   ├── ports.py
+│   │       │   │   └── service.py
+│   │       │   ├── identity
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── entities.py
+│   │       │   │   ├── permissions.py
+│   │       │   │   ├── persistence.py
+│   │       │   │   ├── ports.py
+│   │       │   │   ├── rate_limit.py
+│   │       │   │   ├── security.py
+│   │       │   │   ├── seed.py
+│   │       │   │   └── service.py
+│   │       │   ├── inventory
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── entities.py
+│   │       │   │   ├── persistence.py
+│   │       │   │   ├── ports.py
+│   │       │   │   ├── rules.py
+│   │       │   │   └── service.py
+│   │       │   ├── orders
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── entities.py
+│   │       │   │   ├── persistence.py
+│   │       │   │   ├── ports.py
+│   │       │   │   ├── rules.py
+│   │       │   │   └── service.py
+│   │       │   ├── organizations
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── entities.py
+│   │       │   │   └── persistence.py
+│   │       │   ├── publishing
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── entities.py
+│   │       │   │   ├── persistence.py
+│   │       │   │   ├── ports.py
+│   │       │   │   └── service.py
+│   │       │   ├── __init__.py
+│   │       │   └── README.md
+│   │       ├── entrypoints
+│   │       │   ├── api
+│   │       │   │   ├── routers
+│   │       │   │   │   ├── __init__.py
+│   │       │   │   │   ├── catalog.py
+│   │       │   │   │   ├── commercial.py
+│   │       │   │   │   ├── conversations.py
+│   │       │   │   │   ├── identity.py
+│   │       │   │   │   ├── inventory.py
+│   │       │   │   │   ├── publishing.py
+│   │       │   │   │   └── workspace.py
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── factory.py
+│   │       │   │   ├── main.py
+│   │       │   │   └── services.py
+│   │       │   ├── cli
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── bootstrap_owner.py
+│   │       │   │   ├── configure_autonomous_messaging.py
+│   │       │   │   ├── configure_telegram_account.py
+│   │       │   │   ├── reset_local_owner_password.py
+│   │       │   │   ├── seed_local_ai.py
+│   │       │   │   └── seed_rbac.py
+│   │       │   ├── scheduler
+│   │       │   │   └── __init__.py
+│   │       │   ├── webhook
+│   │       │   │   ├── __init__.py
+│   │       │   │   ├── factory.py
+│   │       │   │   ├── factory_types.py
+│   │       │   │   ├── main.py
+│   │       │   │   └── router.py
+│   │       │   ├── worker
+│   │       │   │   ├── __init__.py
+│   │       │   │   └── app.py
+│   │       │   ├── __init__.py
+│   │       │   ├── event_loop.py
+│   │       │   ├── http_app.py
+│   │       │   ├── local_worker.py
+│   │       │   ├── telegram_poller.py
+│   │       │   └── windows_server.py
+│   │       ├── infrastructure
+│   │       │   ├── __init__.py
+│   │       │   ├── ai_provider.py
+│   │       │   ├── autonomy_metrics.py
+│   │       │   ├── config.py
+│   │       │   ├── database.py
+│   │       │   ├── failover.py
+│   │       │   ├── logging.py
+│   │       │   ├── ollama.py
+│   │       │   ├── openrouter.py
+│   │       │   ├── publishing.py
+│   │       │   ├── readiness.py
+│   │       │   ├── receipt_storage.py
+│   │       │   ├── secrets.py
+│   │       │   ├── telegram.py
+│   │       │   └── workflow_checkpoints.py
+│   │       ├── shared
+│   │       │   ├── __init__.py
+│   │       │   └── errors.py
+│   │       └── __init__.py
+│   ├── tests
+│   │   ├── fixtures
+│   │   │   ├── ai_runtime
+│   │   │   │   └── decision_evals.json
+│   │   │   └── telegram
+│   │   │       ├── business_connection.json
+│   │   │       ├── deleted_messages.json
+│   │   │       ├── edited_message.json
+│   │   │       ├── malformed.json
+│   │   │       └── new_message.json
+│   │   ├── integration
+│   │   │   ├── __init__.py
+│   │   │   ├── test_commercial_persistence.py
+│   │   │   ├── test_inventory_concurrency.py
+│   │   │   ├── test_package_persistence.py
+│   │   │   ├── test_publishing_handoff.py
+│   │   │   └── test_telegram_persistence.py
+│   │   ├── unit
+│   │   │   ├── _secret_resolver_workspace
+│   │   │   ├── ai_runtime
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── test_autonomy.py
+│   │   │   │   ├── test_catalog_guidance.py
+│   │   │   │   ├── test_context_memory.py
+│   │   │   │   ├── test_decision_pipeline.py
+│   │   │   │   ├── test_failover_provider.py
+│   │   │   │   ├── test_generation_catalog_context.py
+│   │   │   │   ├── test_ollama_provider.py
+│   │   │   │   ├── test_openrouter_provider.py
+│   │   │   │   ├── test_policy.py
+│   │   │   │   ├── test_prompt_migration.py
+│   │   │   │   ├── test_service.py
+│   │   │   │   ├── test_tone.py
+│   │   │   │   └── test_workflow.py
+│   │   │   ├── catalog
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── test_importer.py
+│   │   │   │   ├── test_openapi.py
+│   │   │   │   ├── test_rules.py
+│   │   │   │   └── test_service.py
+│   │   │   ├── conversations
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── test_initial_mode.py
+│   │   │   │   ├── test_openapi.py
+│   │   │   │   ├── test_rules.py
+│   │   │   │   ├── test_telegram_adapter.py
+│   │   │   │   └── test_webhook_service.py
+│   │   │   ├── identity
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── test_api.py
+│   │   │   │   ├── test_authentication.py
+│   │   │   │   ├── test_authorization.py
+│   │   │   │   ├── test_openapi.py
+│   │   │   │   ├── test_security.py
+│   │   │   │   └── test_seed.py
+│   │   │   ├── inventory
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── test_openapi.py
+│   │   │   │   ├── test_rules.py
+│   │   │   │   └── test_service.py
+│   │   │   ├── orders
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── test_openapi.py
+│   │   │   │   ├── test_rules.py
+│   │   │   │   ├── test_service.py
+│   │   │   │   └── test_storage.py
+│   │   │   ├── publishing
+│   │   │   │   ├── __init__.py
+│   │   │   │   ├── test_adapter.py
+│   │   │   │   ├── test_consumer.py
+│   │   │   │   ├── test_openapi.py
+│   │   │   │   └── test_service.py
+│   │   │   ├── test_ai_provider.py
+│   │   │   ├── test_config.py
+│   │   │   ├── test_event_loop.py
+│   │   │   ├── test_health.py
+│   │   │   ├── test_logging.py
+│   │   │   ├── test_secrets.py
+│   │   │   ├── test_telegram_poller.py
+│   │   │   └── test_windows_server.py
+│   │   ├── __init__.py
+│   │   ├── conftest.py
+│   │   └── fakes.py
+│   ├── .dockerignore
+│   ├── alembic.ini
+│   ├── Dockerfile
+│   ├── pyproject.toml
+│   └── README.md
+├── datasets
+│   ├── khabarfori_info.md
+│   └── telegram_channels_catalog.xlsx
+├── docs
+│   ├── ai-runtime.md
+│   ├── architecture.md
+│   ├── channel-catalog.md
+│   ├── commercial-workflow.md
+│   ├── controlled-autonomous-messaging.md
+│   ├── delayed-responses.md
+│   ├── identity-rbac.md
+│   ├── implementation-plan.md
+│   ├── inventory.md
+│   ├── pilot-acceptance.md
+│   ├── production-readiness.md
+│   ├── publishing.md
+│   ├── resumable-ai-workflow.md
+│   ├── telegram-advertising-conversation-pattern.md
+│   ├── telegram-business.md
+│   ├── telegram-business-ai-admin-system-prompt.md
+│   ├── unified-inbox.md
+│   └── windows-development.md
+├── frontend
+│   ├── public
+│   │   └── .gitkeep
+│   ├── src
+│   │   └── app
+│   │       ├── catalog-import
+│   │       │   └── page.tsx
+│   │       ├── login
+│   │       │   └── page.tsx
+│   │       ├── packages
+│   │       │   ├── package-state.ts
+│   │       │   └── page.tsx
+│   │       ├── auth.ts
+│   │       ├── commercial-queues.tsx
+│   │       ├── inbox-state.ts
+│   │       ├── layout.tsx
+│   │       ├── page.tsx
+│   │       ├── styles.css
+│   │       └── workspace-shell.tsx
+│   ├── tests
+│   │   ├── auth.test.ts
+│   │   ├── inbox-state.test.ts
+│   │   └── package-state.test.ts
+│   ├── .dockerignore
+│   ├── Dockerfile
+│   ├── eslint.config.mjs
+│   ├── next.config.ts
+│   ├── next-env.d.ts
+│   ├── package.json
+│   ├── package-lock.json
+│   └── tsconfig.json
+├── scripts
+│   ├── set-local-primary-ai.ps1
+│   ├── show-local-logs.ps1
+│   ├── start-local-windows.ps1
+│   ├── status-local-windows.ps1
+│   └── stop-local-windows.ps1
+├── .env.example
+├── .env.windows.example
+├── .gitignore
+├── AGENTS.md
+├── cd
+├── CODEX_PROMPTS.md
+├── compose.yaml
+├── conversation1.json
+├── conversation2.json
+├── conversation3.json
+├── conversation4.json
+├── plan-pattern-response.md
+└── README.md

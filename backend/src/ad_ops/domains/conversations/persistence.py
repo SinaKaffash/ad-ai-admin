@@ -1,4 +1,5 @@
 # mypy: disable-error-code="no-untyped-def,no-untyped-call,no-any-return,assignment"
+import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Self
@@ -67,6 +68,8 @@ from ad_ops.domains.identity.persistence import (
 )
 from ad_ops.infrastructure.database import Base, SessionFactory
 from ad_ops.shared.errors import ApplicationError, permission_denied
+
+logger = logging.getLogger(__name__)
 
 
 class BusinessConnectionRecord(Base):
@@ -791,8 +794,35 @@ class SqlAlchemyConversationUnitOfWork:
                 filter(None, (conversation.latest_inbound_at, event.occurred_at))
             )
         conversation.version += 1
-        if row.direction == "INBOUND":
+        # Do not create work that cannot be processed.  A human-controlled,
+        # paused, or closed conversation must still retain inbound history,
+        # but it is outside the AI response pipeline.  Previously these rows
+        # were queued and later cancelled by the scheduler, which made a
+        # deliberate human takeover indistinguishable from a stuck AI reply.
+        if row.direction == "INBOUND" and conversation.mode in {
+            ConversationMode.AI_ACTIVE.value,
+            ConversationMode.AI_DRAFT_ONLY.value,
+        }:
             await self._aggregate_inbound(conversation, row, now)
+        elif row.direction == "INBOUND":
+            # This log deliberately excludes customer text and external IDs.
+            # Operators need an explicit explanation for the absence of an
+            # LLM trace after a valid webhook, especially after a delivery
+            # failure has transferred the conversation to human control.
+            logger.info(
+                "Inbound message not scheduled for AI processing",
+                extra={
+                    "fields": {
+                        "conversation_id": str(conversation.id),
+                        "conversation_mode": conversation.mode,
+                        "llm_requested": False,
+                        "resolution": (
+                            "Release the conversation to AI_ACTIVE or AI_DRAFT_ONLY "
+                            "through the authorized inbox workflow."
+                        ),
+                    }
+                },
+            )
 
     async def _aggregate_inbound(self, conversation, message, now: datetime) -> None:
         """Extend one durable open batch, capped from its first received event."""
@@ -1391,6 +1421,7 @@ class SqlAlchemyConversationUnitOfWork:
         validate_mode_transition(current, target)
         now = datetime.now(UTC)
         cancelled = 0
+        requeued = 0
         if current != target:
             conversation.mode = target.value
             conversation.state = "CLOSED" if target is ConversationMode.CLOSED else "ACTIVE"
@@ -1414,6 +1445,26 @@ class SqlAlchemyConversationUnitOfWork:
                     response.cancelled_at = now
                     response.cancellation_reason = "CONVERSATION_MODE_CHANGED"
                 cancelled = len(pending)
+                open_batches = (
+                    await self.session.scalars(
+                        select(ProcessingBatchRecord)
+                        .where(
+                            ProcessingBatchRecord.conversation_id == conversation.id,
+                            ProcessingBatchRecord.state == "OPEN",
+                        )
+                        .with_for_update()
+                    )
+                ).all()
+                for batch in open_batches:
+                    batch.state = "CANCELLED"
+                    batch.completed_at = now
+            elif await self._requeue_cancelled_inbound_after_ai_reactivation(conversation, now):
+                # A deliberate return to AI_ACTIVE must not silently lose the
+                # customer's latest turn merely because an operator briefly
+                # entered draft-only or human control.  The response is
+                # regenerated against the new conversation version; we never
+                # revive the stale text or bypass the normal send policy.
+                requeued = 1
         if assign_to_actor:
             active = await self.session.scalar(
                 select(ConversationAssignmentRecord)
@@ -1452,11 +1503,68 @@ class SqlAlchemyConversationUnitOfWork:
             event_type,
             "conversation",
             conversation.id,
-            {"from": current.value, "to": target.value, "cancelled": cancelled},
+            {
+                "from": current.value,
+                "to": target.value,
+                "cancelled": cancelled,
+                "requeued_cancelled_inbound": requeued,
+            },
             correlation_id,
         )
         await self.session.flush()
         return TransitionResult(conversation.id, target, conversation.version, cancelled)
+
+    async def _requeue_cancelled_inbound_after_ai_reactivation(
+        self, conversation: ConversationRecord, now: datetime
+    ) -> bool:
+        """Rebuild one cancelled automatic turn if no later reply has handled it.
+
+        Mode changes invalidate response text by design.  This recovery path
+        only applies when an operator explicitly returns the thread to
+        AI_ACTIVE, and only for a response that was cancelled by that mode
+        change.  A later outbound message means a person has already handled
+        the customer turn, so it must not be reintroduced to the AI queue.
+        """
+
+        response = await self.session.scalar(
+            select(PendingAiResponseRecord)
+            .where(
+                PendingAiResponseRecord.conversation_id == conversation.id,
+                PendingAiResponseRecord.state == "CANCELLED",
+                PendingAiResponseRecord.cancellation_reason == "CONVERSATION_MODE_CHANGED",
+            )
+            .order_by(PendingAiResponseRecord.cancelled_at.desc())
+            .with_for_update()
+            .limit(1)
+        )
+        if response is None:
+            return False
+        message = await self.session.scalar(
+            select(MessageRecord)
+            .where(
+                MessageRecord.id == response.source_message_id,
+                MessageRecord.conversation_id == conversation.id,
+                MessageRecord.direction == "INBOUND",
+                MessageRecord.deleted_at.is_(None),
+                MessageRecord.current_revision == response.source_message_revision,
+            )
+            .with_for_update()
+        )
+        if message is None:
+            return False
+        handled_by_human = await self.session.scalar(
+            select(
+                exists().where(
+                    MessageRecord.conversation_id == conversation.id,
+                    MessageRecord.direction == "OUTBOUND",
+                    MessageRecord.created_at > message.created_at,
+                )
+            )
+        )
+        if handled_by_human:
+            return False
+        await self._aggregate_inbound(conversation, message, now)
+        return True
 
     async def authorize_ai_send(self, response_id) -> AiSendDecision:
         now = datetime.now(UTC)
@@ -1830,16 +1938,6 @@ class SqlAlchemyConversationUnitOfWork:
             )
         )
         if terminal:
-            conversation = await self.session.scalar(
-                select(ConversationRecord)
-                .where(ConversationRecord.id == response.conversation_id)
-                .with_for_update()
-            )
-            assert conversation is not None
-            if conversation.mode == ConversationMode.AI_ACTIVE.value:
-                conversation.mode = ConversationMode.HUMAN_ACTIVE.value
-                conversation.version += 1
-                conversation.updated_at = now
             self.session.add(
                 AuditEventRecord(
                     organization_id=response.organization_id,
@@ -1883,16 +1981,6 @@ class SqlAlchemyConversationUnitOfWork:
                     failed_at=now,
                 )
             )
-            conversation = await self.session.scalar(
-                select(ConversationRecord)
-                .where(ConversationRecord.id == response.conversation_id)
-                .with_for_update()
-            )
-            assert conversation is not None
-            if conversation.mode == ConversationMode.AI_ACTIVE.value:
-                conversation.mode = ConversationMode.HUMAN_ACTIVE.value
-                conversation.version += 1
-                conversation.updated_at = now
             self.session.add(
                 AuditEventRecord(
                     organization_id=response.organization_id,
@@ -1938,6 +2026,62 @@ class SqlAlchemyConversationUnitOfWork:
                     occurred_at=now,
                 )
             )
+        return tuple(recovered)
+
+    async def recover_confirmed_unavailable_deliveries(
+        self,
+        now: datetime,
+        *,
+        failed_before: datetime,
+        failed_after: datetime,
+        max_attempts: int,
+        limit: int,
+    ) -> tuple[uuid.UUID, ...]:
+        """Requeue bounded Telegram failures that never opened a connection."""
+        terminal_failure = (
+            select(ResponseDeliveryFailureRecord.id)
+            .where(
+                ResponseDeliveryFailureRecord.response_id == PendingAiResponseRecord.id,
+                ResponseDeliveryFailureRecord.error_code == "TELEGRAM_API_UNAVAILABLE",
+                ResponseDeliveryFailureRecord.terminal.is_(True),
+                ResponseDeliveryFailureRecord.failed_at <= failed_before,
+                ResponseDeliveryFailureRecord.failed_at >= failed_after,
+            )
+            .exists()
+        )
+        responses = (
+            await self.session.scalars(
+                select(PendingAiResponseRecord)
+                .where(
+                    PendingAiResponseRecord.state == "FAILED",
+                    PendingAiResponseRecord.last_error_code == "TELEGRAM_API_UNAVAILABLE",
+                    PendingAiResponseRecord.attempt_count < max_attempts,
+                    terminal_failure,
+                )
+                .order_by(PendingAiResponseRecord.created_at)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
+        recovered: list[uuid.UUID] = []
+        for response in responses:
+            response.state = "PENDING"
+            response.max_attempts = max_attempts
+            response.next_attempt_at = now
+            response.last_error_code = None
+            self.session.add(
+                AuditEventRecord(
+                    organization_id=response.organization_id,
+                    actor_user_id=None,
+                    event_type="AI_RESPONSE_DELIVERY_RECOVERED",
+                    outcome="SUCCESS",
+                    target_type="pending_ai_response",
+                    target_id=response.id,
+                    details={"previous_error_code": "TELEGRAM_API_UNAVAILABLE"},
+                    occurred_at=now,
+                )
+            )
+            recovered.append(response.id)
         return tuple(recovered)
 
     async def model_context_notes(self, organization_id, conversation_id) -> tuple[str, ...]:

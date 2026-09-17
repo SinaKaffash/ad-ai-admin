@@ -43,7 +43,7 @@ def build_ai_provider(
                             timeout_seconds=settings.ai_http_timeout_seconds,
                             trust_env=settings.ai_trust_env,
                         ),
-                        _config("openai_compatible", settings.ai_primary_model),
+                        _config("openai_compatible", settings.ai_primary_model or ""),
                     )
                 )
         try:

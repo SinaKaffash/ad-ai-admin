@@ -116,6 +116,10 @@ async def run_cycle(*, include_maintenance: bool = False) -> None:
         await _run_safely("dispatch_publications", dispatch_publications)
         if include_maintenance:
             await _run_safely("recover_responses", lambda: _with_engine("recover"))
+            await _run_safely(
+                "recover_confirmed_unavailable_responses",
+                lambda: _with_engine("recover_unavailable"),
+            )
             await _run_safely("reconcile_publications", reconcile_publications)
     finally:
         await engine.dispose()
@@ -133,7 +137,17 @@ async def serve() -> None:
 
     logger.info(
         "local worker started",
-        extra={"fields": {"ai_provider": settings.ai_provider, "ai_model": settings.ai_model}},
+        extra={
+            "fields": {
+                "ai_provider": settings.ai_provider,
+                "ai_model": (
+                    settings.ai_primary_model
+                    if settings.ai_provider == "openai_compatible"
+                    else settings.ai_model
+                ),
+                "primary_endpoint_configured": (settings.ai_provider == "openai_compatible"),
+            }
+        },
     )
     cycle = 0
     while not stopped.is_set():

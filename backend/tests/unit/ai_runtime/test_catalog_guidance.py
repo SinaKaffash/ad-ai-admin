@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,6 +15,7 @@ from ad_ops.domains.ai_runtime.knowledge import (
     PublishedFact,
     _has_availability_request,
     _requested_day,
+    _requested_slot_time,
     bind_published_answer,
     catalog_channel_enquiry_fact,
     catalog_channel_profile_clarification_fact,
@@ -279,6 +280,10 @@ def test_explicit_tomorrow_request_is_still_recognized() -> None:
 
     assert _has_availability_request(message)
     assert _requested_day(message, datetime(2026, 9, 12, tzinfo=UTC)) is not None
+
+
+def test_requested_slot_time_accepts_persian_clock_digits() -> None:
+    assert _requested_slot_time("برای فردا ساعت ۲۰:۰۰ بررسی کنید") == time(20, 0)
 
 
 def test_reservation_request_is_classified_as_a_campaign_turn() -> None:

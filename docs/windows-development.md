@@ -77,6 +77,17 @@ AD_OPS_SESSION_COOKIE_SECURE=false
 AD_OPS_PRODUCTION_PUBLISHING_ENABLED=false
 ```
 
+To change the local OpenAI-compatible primary model without editing code, run:
+
+```powershell
+.\scripts\set-local-primary-ai.ps1 -Model "gemma-3-27b-it" `
+  -ChatCompletionsUrl "http://127.0.0.1:8002/v1/chat/completions"
+```
+
+The endpoint argument is optional when it is unchanged. The command writes only the relevant
+non-secret `AD_OPS_AI_*` values to `.env`; restart the worker afterwards. It does not discover
+or validate a server's model catalog, so use the exact model ID supported by your server.
+
 To use the hosted OpenRouter provider, configure the existing secret reference and restart the
 worker after changing these values:
 
@@ -94,8 +105,8 @@ The database URL must use `postgresql+psycopg://` and a dedicated application
 database. Keep existing database/Redis credentials and the three HMAC secrets.
 URL-encode reserved characters in URL passwords. Telegram tokens stay in ignored
 `.env`; the database stores `env:...` references. The launcher passes these variables
-to child processes. Existing PowerShell environment variables override `.env`;
-use a fresh terminal if old overrides are present.
+to child processes. For local launches, `.env` is authoritative for `AD_OPS_*` settings,
+which prevents stale PowerShell model/provider variables from overriding recent edits.
 
 ## 5. Initialize schema and AI policy
 
@@ -121,6 +132,18 @@ This creates an audit event, enables the organization and its active messaging a
 existing `AI_DRAFT_ONLY` conversations to `AI_ACTIVE`. New conversations are `AI_ACTIVE` only when
 the account has an enabled positive rollout. The policy gate still blocks commercial claims,
 high-risk requests, low-confidence output, and non-allowlisted intents.
+
+If the operator explicitly wants this local pilot to resume automation for every conversation that
+was previously taken over by a human, use the audited opt-in release:
+
+```powershell
+python -m ad_ops.entrypoints.cli.configure_autonomous_messaging `
+  --organization-slug pilot --rollout-percentage 100 --release-human-active
+```
+
+This releases current assignments and moves those conversations to `AI_ACTIVE`; use it only when
+the operator has decided that human control is no longer required. A normal human takeover remains
+the safest way to stop automatic replies for a specific customer.
 
 These commands are repeatable. The development AI initializer creates and activates
 a versioned prompt only when that organization has no decision prompt. It records
@@ -199,9 +222,9 @@ before restarting. An independently running Ollama uses its own service/app logs
 4. Open the dashboard inbox. Allow the default 12-second quiet window, worker
    polling, and model inference time. Local CPU inference can take substantially
    longer than the quiet window.
-5. Inspect the reviewable draft. New conversations default to `AI_DRAFT_ONLY`;
-   an absent automatic reply is expected. Review and send intentionally through
-   the authorized workflow. No testing script sends Telegram messages for you.
+5. With the rollout enabled, `AI_ACTIVE` conversations send policy-authorized replies
+   automatically. `AI_DRAFT_ONLY` conversations still create reviewable drafts and require a
+   dashboard send. No testing script sends Telegram messages for you.
 6. Test an edit, deletion, and human takeover. Revisions/tombstones should appear,
    and takeover should invalidate pending AI responses. Test financial and manager
    approvals separately using synthetic data and manual authorized actions.
@@ -326,8 +349,7 @@ HTTP 200 from the webhook confirms ingestion, not generation or delivery. The lo
 worker startup log reports its effective `ai_provider` and `ai_model`. For local Qwen,
 set `AD_OPS_AI_PROVIDER=ollama`, `AD_OPS_AI_MODEL=qwen3.5:9b`, and
 `AD_OPS_OLLAMA_BASE_URL=http://127.0.0.1:11434` in `.env`, then restart the worker.
-Environment variables inherited by the launcher override `.env`; clear stale provider
-or model overrides first. `AD_OPS_AI_TRUST_ENV=false` keeps Ollama requests independent
+For local launches, `.env` controls the `AD_OPS_*` provider and model settings. `AD_OPS_AI_TRUST_ENV=false` keeps Ollama requests independent
 of system proxy settings. The installed model can be checked at `/api/tags`.
 
 After the inbound quiet window, logs report `AI decision completed`, `AI reply policy

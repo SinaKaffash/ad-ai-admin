@@ -47,6 +47,7 @@ class ResponseCategory(StrEnum):
     PUBLISHED_ANSWER = "published_answer"
     KNOWLEDGE_HANDOFF = "knowledge_handoff"
     SAFE_FALLBACK = "safe_fallback"
+    APPLICATION_GUIDANCE = "application_guidance"
 
 
 class DraftOutcome(BaseModel):

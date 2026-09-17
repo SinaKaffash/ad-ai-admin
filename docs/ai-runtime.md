@@ -15,7 +15,8 @@ role-specific `*_OPENROUTER_MODELS` priority lists for OpenRouter, independently
 
 For a configurable OpenAI-compatible primary, set `AD_OPS_AI_PROVIDER=openai_compatible`,
 `AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL` to the full `/v1/chat/completions` URL (IP address or
-domain), `AD_OPS_AI_PRIMARY_MODEL`, and an `env:` key reference. Each request attempts that
+domain), the required `AD_OPS_AI_PRIMARY_MODEL` using that server's exact model ID, and an `env:`
+key reference. Restart the worker after changing these values. Each request attempts that
 endpoint first, then the configured OpenRouter model list, then local Ollama.
 
 The AI runtime accepts an allowlisted `DecisionContext` and returns a strict

@@ -53,7 +53,17 @@ class Settings(BaseSettings):
     telegram_webhook_hmac_key: SecretStr
     telegram_api_base_url: str = "https://api.telegram.org"
     telegram_http_timeout_seconds: float = Field(default=10.0, gt=0, le=30)
-    telegram_streaming_enabled: bool = True
+    # Do not inherit HTTP(S)_PROXY by default. A local development proxy or a
+    # stale corporate proxy must not silently become the Telegram delivery path.
+    telegram_http_trust_env: bool = False
+    # Telegram can require a dedicated, organization-approved egress proxy in
+    # networks that block direct access. This remains a secret because proxy
+    # URLs may contain credentials.
+    telegram_http_proxy_url: SecretStr | None = None
+    # sendMessageDraft is an optional Telegram capability and is not available
+    # for every connected business bot. Keep durable sendMessage delivery as
+    # the production default; operators may explicitly opt into previews.
+    telegram_streaming_enabled: bool = False
     telegram_streaming_chunk_chars: int = Field(default=120, ge=32, le=512)
     telegram_streaming_interval_seconds: float = Field(default=0.35, ge=0.25, le=2.0)
     telegram_streaming_max_updates: int = Field(default=12, ge=1, le=15)
@@ -81,7 +91,12 @@ class Settings(BaseSettings):
     # Primary OpenAI-compatible endpoint. This is the complete chat-completions
     # URL so an operator can point it at either an IP address or a domain.
     ai_primary_chat_completions_url: str = "http://127.0.0.1:8002/v1/chat/completions"
-    ai_primary_model: str = "deepseek-v4-flash"
+    # An OpenAI-compatible server still needs an explicit model ID in every
+    # request.  Do not default this to a vendor-specific value: many local
+    # servers accept an unknown ID and silently choose a model, which leaves
+    # audit records and provider requests inconsistent with the operator's
+    # intent.
+    ai_primary_model: str | None = None
     ai_primary_api_key_secret_ref: str = "env:PRIMARY_LLM_API_KEY"
     ai_primary_attempt_timeout_seconds: float = Field(default=45.0, gt=0, le=120)
     ai_trust_env: bool = False
@@ -100,6 +115,11 @@ class Settings(BaseSettings):
     response_max_attempts: int = Field(default=3, ge=1, le=10)
     response_retry_base_seconds: int = Field(default=5, ge=1, le=300)
     response_retry_cap_seconds: int = Field(default=300, ge=1, le=3600)
+    # A failed connection proves Telegram did not accept the message, so a
+    # bounded recovery window is safe after a transient egress outage.
+    response_unavailable_recovery_max_attempts: int = Field(default=8, ge=1, le=20)
+    response_unavailable_recovery_window_seconds: int = Field(default=3600, ge=60, le=86_400)
+    response_unavailable_recovery_delay_seconds: int = Field(default=300, ge=30, le=3600)
     response_sending_timeout_seconds: int = Field(default=120, ge=30, le=900)
     receipt_max_bytes: int = Field(default=5_242_880, ge=1024, le=20_971_520)
     receipt_access_ttl_seconds: int = Field(default=300, ge=30, le=900)
@@ -140,6 +160,19 @@ class Settings(BaseSettings):
             raise ValueError("s3_endpoint_url must be an absolute HTTP(S) URL")
         return value.rstrip("/")
 
+    @field_validator("telegram_http_proxy_url", mode="before")
+    @classmethod
+    def validate_telegram_proxy_url(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value() if isinstance(value, SecretStr) else value
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        parsed = urlparse(raw)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("telegram_http_proxy_url must be an absolute HTTP(S) proxy URL")
+        return raw.rstrip("/")
+
     @field_validator("ollama_base_url", "public_api_base_url", "ai_primary_chat_completions_url")
     @classmethod
     def validate_ollama_base_url(cls, value: str) -> str:
@@ -148,12 +181,24 @@ class Settings(BaseSettings):
             raise ValueError("service base URLs must be absolute HTTP(S) URLs")
         return value.rstrip("/")
 
-    @field_validator("ai_model", "ai_fallback_model", "ai_routing_model", "ai_primary_model")
+    @field_validator("ai_model", "ai_fallback_model", "ai_routing_model")
     @classmethod
     def validate_ai_model(cls, value: str) -> str:
         normalized = value.strip()
         if not normalized or len(normalized) > 160:
             raise ValueError("AI model must be between 1 and 160 characters")
+        return normalized
+
+    @field_validator("ai_primary_model", mode="before")
+    @classmethod
+    def validate_primary_ai_model(cls, value: object) -> str | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if not isinstance(value, str):
+            raise ValueError("AI primary model must be a string")
+        normalized = value.strip()
+        if len(normalized) > 160:
+            raise ValueError("AI primary model must be between 1 and 160 characters")
         return normalized
 
     @field_validator("ai_openrouter_models")
@@ -232,10 +277,14 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def reject_unsafe_production_values(self) -> Self:
+        if self.ai_provider == "openai_compatible" and self.ai_primary_model is None:
+            raise ValueError("ai_primary_model is required when ai_provider is openai_compatible")
         if self.inbound_quiet_window_seconds > self.inbound_max_aggregation_seconds:
             raise ValueError("quiet window cannot exceed maximum aggregation")
         if self.response_retry_base_seconds > self.response_retry_cap_seconds:
             raise ValueError("retry base cannot exceed retry cap")
+        if self.response_unavailable_recovery_max_attempts < self.response_max_attempts:
+            raise ValueError("unavailable recovery attempts cannot be below response max attempts")
         if self.publication_retry_base_seconds > self.publication_retry_cap_seconds:
             raise ValueError("publication retry base cannot exceed retry cap")
         if self.ai_openrouter_attempt_timeout_seconds > self.ai_http_timeout_seconds:

@@ -35,13 +35,18 @@ function Test-OllamaReady {
     }
 }
 
-# Make non-AD_OPS secret references available to child processes without putting
-# credentials in command lines. Existing process-level variables take precedence.
+# Make secret references available to child processes without putting credentials
+# in command lines. The local .env is the source of truth for AD_OPS_* settings:
+# otherwise a stale value inherited from PowerShell can override a recently edited
+# .env file, while Pydantic still reports the inherited model in worker traces.
+# Non-AD_OPS secrets retain process-environment precedence so they can be supplied
+# by a secure shell or secret manager rather than committed to .env.
 Get-Content -LiteralPath (Join-Path $projectRoot ".env") | ForEach-Object {
     if ($_ -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
         $name = $Matches[1]
         $value = $Matches[2]
-        if (-not [Environment]::GetEnvironmentVariable($name, "Process")) {
+        if ($name.StartsWith("AD_OPS_", [System.StringComparison]::OrdinalIgnoreCase) -or
+            -not [Environment]::GetEnvironmentVariable($name, "Process")) {
             [Environment]::SetEnvironmentVariable($name, $value, "Process")
         }
     }

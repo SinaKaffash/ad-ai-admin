@@ -23,13 +23,19 @@ Failures return it to `PENDING` with bounded exponential backoff. Each failure i
 last permitted attempt sets the response to `FAILED` and writes a terminal failure record for
 operator visibility. Successful placeholder replies are projected into message history.
 
-After all policy and freshness checks pass, the Telegram sender previews the already-validated
-reply with `sendMessageDraft` using cumulative text and one stable draft ID per response. Updates
-are bounded and paced below Telegram's documented per-peer live-draft limits. The preview is
-ephemeral; the complete reply is persisted exactly once with the existing Business
-`sendMessage` call. A rejected, unavailable, or unsupported draft is non-fatal and falls back to
-the normal final send. Raw provider tokens are never streamed before schema, commercial-safety,
-autonomy, and freshness validation.
+For a terminal `TELEGRAM_API_UNAVAILABLE` failure, resolve the approved egress route first. This
+error means a connection was never established, so a periodic, audited recovery task may reopen
+only recent failures after a cooldown. It is bounded by
+`AD_OPS_RESPONSE_UNAVAILABLE_RECOVERY_MAX_ATTEMPTS` and
+`AD_OPS_RESPONSE_UNAVAILABLE_RECOVERY_WINDOW_SECONDS`; stale conversations still fail the normal
+version and reply-window checks. Timeouts and every other ambiguous delivery outcome remain
+terminal for human review and are never retried automatically.
+
+After all policy and freshness checks pass, the Telegram sender persists the validated reply once
+with the Business `sendMessage` call. Operators may opt into `sendMessageDraft` previews after
+verifying support for the specific connected bot; previews use cumulative text and a stable draft
+ID, remain ephemeral, and fall back to the normal final send when unavailable. Raw provider tokens
+are never streamed before schema, commercial-safety, autonomy, and freshness validation.
 
 Authorization also records `sending_started_at`. A periodic recovery task treats a send left in
 `SENDING` beyond `AD_OPS_RESPONSE_SENDING_TIMEOUT_SECONDS` as an ambiguous outcome: it marks the
@@ -50,8 +56,13 @@ Configuration:
 - `AD_OPS_RESPONSE_MAX_ATTEMPTS` (default 3)
 - `AD_OPS_RESPONSE_RETRY_BASE_SECONDS` (default 5)
 - `AD_OPS_RESPONSE_RETRY_CAP_SECONDS` (default 300)
+- `AD_OPS_RESPONSE_UNAVAILABLE_RECOVERY_MAX_ATTEMPTS` (default 8, range 1–20)
+- `AD_OPS_RESPONSE_UNAVAILABLE_RECOVERY_WINDOW_SECONDS` (default 3600, range 60–86400)
+- `AD_OPS_RESPONSE_UNAVAILABLE_RECOVERY_DELAY_SECONDS` (default 300, range 30–3600)
 - `AD_OPS_RESPONSE_SENDING_TIMEOUT_SECONDS` (default 120, range 30–900)
-- `AD_OPS_TELEGRAM_STREAMING_ENABLED` (default `true`)
+- `AD_OPS_TELEGRAM_HTTP_PROXY_URL` (optional secret; an organization-approved absolute `http://` or `https://` egress proxy used for Telegram sends)
+- `AD_OPS_TELEGRAM_HTTP_TRUST_ENV` (default `false`; set to `true` only when the process environment's proxy and certificate settings are intentionally approved)
+- `AD_OPS_TELEGRAM_STREAMING_ENABLED` (default `false`; opt in only after `sendMessageDraft` is verified for the connected bot)
 - `AD_OPS_TELEGRAM_STREAMING_CHUNK_CHARS` (default 120, range 32–512)
 - `AD_OPS_TELEGRAM_STREAMING_INTERVAL_SECONDS` (default 0.35, range 0.25–2.0)
 - `AD_OPS_TELEGRAM_STREAMING_MAX_UPDATES` (default 12, range 1–15)

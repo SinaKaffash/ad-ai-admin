@@ -14,6 +14,7 @@ from ad_ops.domains.ai_runtime.context import (
 )
 from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
+    campaign_time_clarification_decision,
     safe_fallback_decision,
     unknown_fact_handoff_decision,
 )
@@ -42,6 +43,7 @@ _DIRECT_CATALOG_TARIFF_FACT_KINDS = frozenset(
         "catalog_package_summary",
     }
 )
+_DIRECT_LIVE_FACT_KINDS = frozenset({"slot_availability"})
 
 
 # Facts are read from current tenant-scoped database records and passed as a
@@ -150,11 +152,11 @@ class DraftGenerationService:
             # The lead deliberately bounds factual context; the writer receives
             # only facts selected by the tenant-scoped database reader.
             facts_for_context = tuple(fact for fact in facts if fact.id in plan.approved_fact_ids)
-            tariff_fact = next(
+            direct_fact = next(
                 (
                     fact
                     for fact in facts_for_context
-                    if fact.kind in _DIRECT_CATALOG_TARIFF_FACT_KINDS
+                    if fact.kind in _DIRECT_CATALOG_TARIFF_FACT_KINDS | _DIRECT_LIVE_FACT_KINDS
                 ),
                 None,
             )
@@ -194,7 +196,25 @@ class DraftGenerationService:
                     ContextMessage(role=MessageRole.CUSTOMER, text=draft_input.customer_message),
                 ),
             )
-            if missing_fact_fallback:
+            campaign_time_guidance = campaign_time_clarification_decision(
+                draft_input.customer_message, draft_input.recent_messages
+            )
+            if campaign_time_guidance is not None:
+                # Asking for a clock time after the customer gave a channel and
+                # day contains no commercial fact.  Render it locally instead
+                # of consuming a model call, then use the inventory reader only
+                # when the customer supplies a specific time.
+                outcome = await self._decisions.decide(
+                    organization_id=draft_input.organization_id,
+                    conversation_id=draft_input.conversation_id,
+                    conversation_version=draft_input.conversation_version,
+                    context=context,
+                    application_decision=campaign_time_guidance,
+                    response_category=ResponseCategory.APPLICATION_GUIDANCE,
+                    orchestration_plan=plan.model_dump(mode="json"),
+                    allow_safe_fallback=False,
+                )
+            elif missing_fact_fallback:
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,
                     conversation_id=draft_input.conversation_id,
@@ -207,12 +227,13 @@ class DraftGenerationService:
                     orchestration_plan=plan.model_dump(mode="json"),
                     allow_safe_fallback=False,
                 )
-            elif tariff_fact is not None:
+            elif direct_fact is not None:
                 # The catalog reader constructed this exact response from the
-                # current published plan versions.  Do not ask an LLM to
-                # repeat, select, or paraphrase a commercial amount.
+                # current published plan or inventory rows. Do not ask an LLM
+                # to repeat, select, or paraphrase a commercial amount or live
+                # availability result.
                 application_decision, _ = bind_published_answer(
-                    FAIL_CLOSED_DECISION, (tariff_fact,)
+                    FAIL_CLOSED_DECISION, (direct_fact,)
                 )
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,

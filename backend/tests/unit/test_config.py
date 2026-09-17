@@ -35,6 +35,9 @@ def test_required_configuration_is_accepted() -> None:
     assert settings.environment == "test"
     assert settings.database_url.get_secret_value().startswith("postgresql+psycopg://")
     assert "password" not in repr(settings)
+    assert settings.telegram_http_trust_env is False
+    assert settings.telegram_http_proxy_url is None
+    assert settings.telegram_streaming_enabled is False
 
 
 def test_local_task_backend_and_ollama_are_accepted() -> None:
@@ -51,6 +54,18 @@ def test_local_task_backend_and_ollama_are_accepted() -> None:
     assert settings.ollama_base_url == "http://127.0.0.1:11434"
 
 
+def test_explicit_telegram_proxy_is_validated_and_redacted() -> None:
+    settings = Settings.model_validate(
+        valid_settings(telegram_http_proxy_url="http://proxy-user:proxy-secret@proxy.test:8080/")
+    )
+
+    assert settings.telegram_http_proxy_url is not None
+    assert settings.telegram_http_proxy_url.get_secret_value() == (
+        "http://proxy-user:proxy-secret@proxy.test:8080"
+    )
+    assert "proxy-secret" not in repr(settings)
+
+
 def test_openrouter_model_priority_and_local_fallback_are_configurable() -> None:
     settings = Settings.model_validate(
         valid_settings(
@@ -62,6 +77,21 @@ def test_openrouter_model_priority_and_local_fallback_are_configurable() -> None
 
     assert settings.ai_openrouter_models == "first/model,second/model"
     assert settings.openrouter_model_priority == ("first/model", "second/model")
+
+
+def test_openai_compatible_provider_requires_an_explicit_primary_model() -> None:
+    with pytest.raises(ValidationError, match="ai_primary_model is required"):
+        Settings.model_validate(
+            valid_settings(ai_provider="openai_compatible", ai_primary_model="")
+        )
+
+
+def test_openai_compatible_provider_preserves_the_configured_primary_model() -> None:
+    settings = Settings.model_validate(
+        valid_settings(ai_provider="openai_compatible", ai_primary_model="gemma-3-27b-it")
+    )
+
+    assert settings.ai_primary_model == "gemma-3-27b-it"
     assert settings.ai_fallback_model == "qwen3.5:9b"
 
 
@@ -77,11 +107,9 @@ def test_role_specific_openrouter_priorities_fall_back_to_the_shared_list() -> N
 
     assert settings.routing_openrouter_model_priority == ("router/first", "router/second")
     assert settings.customer_openrouter_model_priority == ("writer/first",)
-    assert (
-        settings.model_copy(update={"ai_routing_openrouter_models": None})
-        .routing_openrouter_model_priority
-        == ("shared/first", "shared/second")
-    )
+    assert settings.model_copy(
+        update={"ai_routing_openrouter_models": None}
+    ).routing_openrouter_model_priority == ("shared/first", "shared/second")
 
 
 def test_empty_optional_role_specific_openrouter_priorities_use_the_shared_list() -> None:
@@ -104,6 +132,7 @@ def test_empty_optional_role_specific_openrouter_priorities_use_the_shared_list(
         ("rabbitmq_url", "https://rabbitmq.example.test"),
         ("redis_url", "memcached://cache:11211"),
         ("s3_endpoint_url", "minio:9000"),
+        ("telegram_http_proxy_url", "socks5://proxy.example.test:1080"),
         ("ollama_base_url", "127.0.0.1:11434"),
         ("s3_bucket", "INVALID_BUCKET"),
         ("session_hmac_key", "too-short"),
@@ -160,6 +189,13 @@ def test_publication_retry_base_cannot_exceed_cap() -> None:
     with pytest.raises(ValidationError):
         Settings.model_validate(
             valid_settings(publication_retry_base_seconds=10, publication_retry_cap_seconds=5)
+        )
+
+
+def test_unavailable_recovery_attempts_cannot_be_lower_than_normal_attempts() -> None:
+    with pytest.raises(ValidationError, match="unavailable recovery attempts"):
+        Settings.model_validate(
+            valid_settings(response_max_attempts=4, response_unavailable_recovery_max_attempts=3)
         )
 
 

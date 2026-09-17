@@ -27,6 +27,8 @@ class FakeRuntimeUow:
         self.failures: list[tuple[int, bool]] = []
         self.commits = 0
         self.recovered: tuple[UUID, ...] = ()
+        self.unavailable_recovered: tuple[UUID, ...] = ()
+        self.unavailable_recovery_args: dict[str, object] = {}
 
     async def __aenter__(self) -> Self:
         return self
@@ -62,6 +64,19 @@ class FakeRuntimeUow:
         self, now: datetime, stale_before: datetime, limit: int
     ) -> tuple[UUID, ...]:
         return self.recovered[:limit]
+
+    async def recover_confirmed_unavailable_deliveries(
+        self, now: datetime, *, failed_before: datetime, failed_after: datetime,
+        max_attempts: int, limit: int,
+    ) -> tuple[UUID, ...]:
+        self.unavailable_recovery_args = {
+            "now": now,
+            "failed_before": failed_before,
+            "failed_after": failed_after,
+            "max_attempts": max_attempts,
+            "limit": limit,
+        }
+        return self.unavailable_recovered[:limit]
 
 
 class Sender:
@@ -198,3 +213,26 @@ async def test_stuck_send_recovery_is_committed() -> None:
 
     assert recovered == (response_id,)
     assert uow.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_confirmed_unavailable_delivery_recovery_is_bounded_and_committed() -> None:
+    response_id = uuid4()
+    now = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    uow = FakeRuntimeUow(response_id)
+    uow.unavailable_recovered = (response_id,)
+    engine = ResponseEngine(lambda: uow, IntentDelayPolicy(), clock=ControlledClock(now))
+
+    recovered = await engine.recover_confirmed_unavailable_deliveries(
+        recovery_delay_seconds=300,
+        recovery_window_seconds=3600,
+        max_attempts=8,
+    )
+
+    assert recovered == (response_id,)
+    assert uow.commits == 1
+    assert uow.unavailable_recovery_args["failed_before"] == datetime(
+        2026, 1, 1, 11, 55, tzinfo=UTC
+    )
+    assert uow.unavailable_recovery_args["failed_after"] == datetime(2026, 1, 1, 11, tzinfo=UTC)
+    assert uow.unavailable_recovery_args["max_attempts"] == 8

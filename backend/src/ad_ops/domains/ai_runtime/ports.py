@@ -39,6 +39,10 @@ class RuntimeUnitOfWork(Protocol):
     async def recover_stuck_dispatches(
         self, now: datetime, stale_before: datetime, limit: int
     ) -> tuple[UUID, ...]: ...
+    async def recover_confirmed_unavailable_deliveries(
+        self, now: datetime, *, failed_before: datetime, failed_after: datetime,
+        max_attempts: int, limit: int,
+    ) -> tuple[UUID, ...]: ...
     async def batch_delay_context(self, batch_id: UUID) -> DelayContext: ...
 
 

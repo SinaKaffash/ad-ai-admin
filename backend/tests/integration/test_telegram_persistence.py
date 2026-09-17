@@ -220,7 +220,42 @@ async def test_reused_update_id_with_different_payload_is_rejected(postgres_mess
 
 
 @pytest.mark.asyncio
-async def test_interrupted_send_is_failed_closed_and_handed_to_human(postgres_messaging) -> None:
+async def test_human_controlled_conversation_persists_inbound_without_queuing_ai_work(
+    postgres_messaging,
+) -> None:
+    factory, account_id, _, _ = postgres_messaging
+    now = datetime(2026, 1, 2, tzinfo=UTC)
+    await ingest_fixture(factory, account_id, "business_connection.json", now)
+    await ingest_synthetic_message(factory, account_id, update_id=3051, message_id=71, now=now)
+    async with factory() as uow:
+        conversation = await uow.session.scalar(select(ConversationRecord))
+        assert conversation is not None
+        conversation.mode = ConversationMode.HUMAN_ACTIVE.value
+        await uow.commit()
+
+    await ingest_synthetic_message(
+        factory, account_id, update_id=3052, message_id=72, now=now + timedelta(seconds=1)
+    )
+
+    async with factory() as uow:
+        inbound_count = await uow.session.scalar(
+            select(func.count())
+            .select_from(MessageRecord)
+            .where(MessageRecord.direction == "INBOUND")
+        )
+        batch_count = await uow.session.scalar(
+            select(func.count()).select_from(ProcessingBatchRecord)
+        )
+    assert inbound_count == 2
+    # The first message entered while AI control was active; the second did not
+    # create background work after the explicit human takeover.
+    assert batch_count == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupted_send_is_failed_closed_without_disabling_future_ai_work(
+    postgres_messaging,
+) -> None:
     factory, account_id, organization_id, _ = postgres_messaging
     now = datetime(2026, 1, 2, 12, tzinfo=UTC)
     await ingest_fixture(factory, account_id, "business_connection.json", now)
@@ -278,9 +313,98 @@ async def test_interrupted_send_is_failed_closed_and_handed_to_human(postgres_me
         assert manual_attempt is not None and manual_attempt.state == "UNKNOWN"
         assert manual_attempt.failure_code == "DELIVERY_WORKER_LOST"
         assert manual_attempt.completed_at == now
-        assert conversation is not None and conversation.mode == "HUMAN_ACTIVE"
+        assert conversation is not None and conversation.mode == "AI_ACTIVE"
     assert recovered == (pending_id,)
     assert failure_count == 1
+
+    await ingest_synthetic_message(
+        factory,
+        account_id,
+        update_id=3053,
+        message_id=73,
+        now=now + timedelta(minutes=1),
+    )
+
+    async with factory() as uow:
+        next_batch = await uow.session.scalar(
+            select(ProcessingBatchRecord)
+            .where(
+                ProcessingBatchRecord.conversation_id == conversation_id,
+                ProcessingBatchRecord.state == "OPEN",
+            )
+            .order_by(ProcessingBatchRecord.created_at.desc())
+        )
+    assert next_batch is not None
+
+
+@pytest.mark.asyncio
+async def test_terminal_send_failure_keeps_ai_active_for_next_inbound(
+    postgres_messaging,
+) -> None:
+    factory, account_id, organization_id, _ = postgres_messaging
+    now = datetime(2026, 1, 2, 12, tzinfo=UTC)
+    await ingest_fixture(factory, account_id, "business_connection.json", now)
+    await ingest_fixture(factory, account_id, "new_message.json", now)
+    async with factory() as uow:
+        conversation = await uow.session.scalar(select(ConversationRecord))
+        message = await uow.session.scalar(
+            select(MessageRecord).where(MessageRecord.current_revision > 0)
+        )
+        assert conversation is not None and message is not None
+        conversation.mode = ConversationMode.AI_ACTIVE.value
+        pending = PendingAiResponseRecord(
+            organization_id=organization_id,
+            conversation_id=conversation.id,
+            generated_for_version=conversation.version,
+            source_message_id=message.id,
+            source_message_revision=message.current_revision,
+            text="پیام آزمایشی",
+            not_before=now - timedelta(seconds=1),
+            state="SENDING",
+            created_at=now - timedelta(seconds=1),
+            intent_category="GENERAL",
+            attempt_count=3,
+            max_attempts=3,
+            sending_started_at=now,
+        )
+        uow.session.add(pending)
+        await uow.commit()
+        pending_id = pending.id
+        conversation_id = conversation.id
+
+    async with factory() as uow:
+        assert (
+            await uow.fail_dispatch(
+                pending_id,
+                "TELEGRAM_API_UNAVAILABLE",
+                now,
+                retry_at=now + timedelta(seconds=5),
+            )
+            == "FAILED"
+        )
+        await uow.commit()
+
+    await ingest_synthetic_message(
+        factory,
+        account_id,
+        update_id=3054,
+        message_id=74,
+        now=now + timedelta(minutes=1),
+    )
+
+    async with factory() as uow:
+        conversation = await uow.session.get(ConversationRecord, conversation_id)
+        next_batch = await uow.session.scalar(
+            select(ProcessingBatchRecord)
+            .where(
+                ProcessingBatchRecord.conversation_id == conversation_id,
+                ProcessingBatchRecord.state == "OPEN",
+            )
+            .order_by(ProcessingBatchRecord.created_at.desc())
+        )
+        conversation_mode = conversation.mode if conversation is not None else None
+    assert conversation_mode == ConversationMode.AI_ACTIVE.value
+    assert next_batch is not None
 
 
 @pytest.mark.asyncio
@@ -556,9 +680,78 @@ async def test_takeover_atomically_cancels_pending_response(postgres_messaging) 
                 ConversationAssignmentRecord.released_at.is_(None)
             )
         )
+        batch = await uow.session.scalar(select(ProcessingBatchRecord))
         assert not decision.allowed
         assert decision.failure_code == "AI_RESPONSE_NOT_PENDING"
         assert assignment is not None and assignment.user_id == user_id
+        assert batch is not None and batch.state == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_returning_to_ai_active_requeues_latest_mode_cancelled_inbound(
+    postgres_messaging,
+) -> None:
+    factory, account_id, organization_id, user_id = postgres_messaging
+    now = datetime.now(UTC)
+    await ingest_fixture(factory, account_id, "business_connection.json", now)
+    await ingest_fixture(factory, account_id, "new_message.json", now)
+    async with factory() as uow:
+        conversation = await uow.session.scalar(select(ConversationRecord))
+        message = await uow.session.scalar(
+            select(MessageRecord).where(MessageRecord.current_revision > 0)
+        )
+        assert conversation is not None and message is not None
+        pending = PendingAiResponseRecord(
+            organization_id=organization_id,
+            conversation_id=conversation.id,
+            generated_for_version=conversation.version,
+            source_message_id=message.id,
+            source_message_revision=message.current_revision,
+            text="draft",
+            not_before=now,
+            state="PENDING",
+            created_at=now,
+        )
+        uow.session.add(pending)
+        await uow.commit()
+        conversation_id = conversation.id
+
+    async with factory() as uow:
+        await uow.transition_mode(
+            organization_id,
+            user_id,
+            conversation_id,
+            ConversationMode.AI_DRAFT_ONLY,
+            "corr-draft",
+            "CONVERSATION_MODE_CHANGED",
+            False,
+        )
+        await uow.commit()
+
+    async with factory() as uow:
+        result = await uow.transition_mode(
+            organization_id,
+            user_id,
+            conversation_id,
+            ConversationMode.AI_ACTIVE,
+            "corr-active",
+            "CONVERSATION_MODE_CHANGED",
+            False,
+        )
+        await uow.commit()
+
+    async with factory() as uow:
+        recovered = await uow.session.scalar(
+            select(PendingAiResponseRecord).where(PendingAiResponseRecord.id == pending.id)
+        )
+        batch = await uow.session.scalar(
+            select(ProcessingBatchRecord).where(ProcessingBatchRecord.state == "OPEN")
+        )
+        assert recovered is not None and recovered.state == "CANCELLED"
+        assert batch is not None
+        assert batch.conversation_id == conversation_id
+        assert batch.conversation_version == result.version
+        assert batch.ready_at >= now
 
 
 @pytest.mark.asyncio

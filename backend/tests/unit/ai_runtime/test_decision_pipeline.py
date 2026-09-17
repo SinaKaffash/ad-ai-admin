@@ -21,6 +21,7 @@ from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
     ConversationalDecision,
     CustomerTurnKind,
+    campaign_time_clarification_decision,
     classify_customer_turn,
     safe_fallback_decision,
 )
@@ -87,6 +88,29 @@ def test_trusted_knowledge_uuid_metadata_does_not_trigger_card_data_detection() 
     assert context.approved_knowledge[0].passage_id.startswith("plan:")
 
 
+def test_campaign_follow_up_for_tomorrow_asks_only_for_publication_time() -> None:
+    decision = campaign_time_clarification_decision(
+        "فردا میخوام بره",
+        (("INBOUND", "برای کانال اخبار مشهد میخوام"),),
+    )
+
+    assert decision is not None
+    assert decision.intent.value == "campaign_requirements"
+    assert decision.missing_fields == ["publication_time"]
+    assert "اخبار مشهد" in decision.customer_message
+    assert "ساعت دقیق" in decision.customer_message
+
+
+def test_campaign_follow_up_does_not_repeat_time_question_when_time_is_given() -> None:
+    assert (
+        campaign_time_clarification_decision(
+            "فردا ساعت ۲۰:۰۰ میخوام بره",
+            (("INBOUND", "برای کانال اخبار مشهد میخوام"),),
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     "message",
     [
@@ -108,6 +132,37 @@ def test_wellbeing_greetings_are_low_risk_conversation(message: str) -> None:
         assert "پیام‌تون رو دیدم" in fallback.customer_message
     else:
         assert "احوال‌پرسی" in fallback.customer_message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "سلام وقت بخیر دوست عزیز",
+        "سلام، وقت‌تون بخیر جناب",
+        "درود دوست گرامی",
+    ],
+)
+def test_polite_greeting_variants_receive_a_greeting_reply(message: str) -> None:
+    assert classify_customer_turn(message) is CustomerTurnKind.CONVERSATIONAL
+
+    fallback = safe_fallback_decision(message)
+
+    assert fallback.customer_message.startswith("سلام، وقت‌تون بخیر.")
+    assert fallback.customer_message != "حتماً، با کمال میل. بفرمایید؛ گوش می‌دم."
+
+
+@pytest.mark.parametrize(
+    "message,kind",
+    [
+        ("سلام وقت بخیر، تعرفه تبلیغات چنده؟", CustomerTurnKind.CAMPAIGN_ENQUIRY),
+        ("سلام، شرایط درج تبلیغ چیه؟", CustomerTurnKind.POLICY_OR_FAQ),
+        ("سلام، می‌تونم یه سؤال بپرسم؟", CustomerTurnKind.CONVERSATIONAL),
+    ],
+)
+def test_greeting_prefix_does_not_hide_the_actual_customer_intent(
+    message: str, kind: CustomerTurnKind
+) -> None:
+    assert classify_customer_turn(message) is kind
 
 
 def registry(organization_id: UUID) -> ImmutablePromptRegistry:

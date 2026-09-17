@@ -2,6 +2,7 @@
 
 # ruff: noqa: E501
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
@@ -475,17 +476,25 @@ class PublishedKnowledgeReader:
                     scored.append((10, catalog_tariff_fact()))
             if conversation_id is not None:
                 live_fact = None
-                if len(named_package_ids) == 1 and _has_availability_request(query):
+                # A short follow-up such as "ساعت ۲۰" is meaningful only with
+                # the customer-provided channel/day immediately before it. The
+                # current turn must still contain an availability marker, so an
+                # old date can never make an unrelated greeting query inventory.
+                availability_query = "\n".join(
+                    value for value in (query, normalize_query(channel_context or "")) if value
+                )
+                availability_requested = _has_availability_request(query)
+                if len(named_package_ids) == 1 and availability_requested:
                     package = next(item for item in package_rows if item.id in named_package_ids)
                     live_fact = await _live_package_availability_fact(
-                        uow.session, organization_id, package, query
+                        uow.session, organization_id, package, availability_query
                     )
-                if live_fact is None:
+                if live_fact is None and availability_requested:
                     live_fact = await _live_conversation_fact(
                         uow.session,
                         organization_id,
                         conversation_id,
-                        query,
+                        availability_query,
                         tuple(channels),
                         remembered_channel_ids=named_channel_ids,
                     )
@@ -682,6 +691,41 @@ async def _live_conversation_fact(
             rows.append(slot)
         if len(rows) == 3:
             break
+    requested_time = _requested_slot_time(query)
+    if requested_time is not None:
+        local_zone = ZoneInfo("Asia/Tehran")
+        matching = [
+            slot
+            for slot in rows
+            if slot.starts_at.astimezone(local_zone).time().replace(second=0, microsecond=0)
+            == requested_time
+        ]
+        requested_label = requested_time.strftime("%H:%M")
+        if matching:
+            return PublishedFact(
+                id=(
+                    f"slots:{channel.id}:{starts_at.date().isoformat()}:"
+                    + ",".join(str(slot.id) for slot in matching)
+                ),
+                channel_id=channel.id,
+                title="ظرفیت ساعت انتخابی",
+                text=(
+                    f"برای {channel.name} در ساعت {requested_label} این بازه، "
+                    "جایگاه آزاد ثبت شده است."
+                ),
+                kind="slot_availability",
+                source_versions=tuple(f"slot:{slot.id}:available" for slot in matching),
+            )
+        return PublishedFact(
+            id=f"slots:{channel.id}:{starts_at.date().isoformat()}:{requested_label}",
+            channel_id=channel.id,
+            title="ظرفیت ساعت انتخابی",
+            text=(
+                f"برای {channel.name} در ساعت {requested_label} این بازه، "
+                "جایگاه آزادی ثبت نشده است. اگر ساعت دیگری مدنظر دارید، بفرمایید تا بررسی شود."
+            ),
+            kind="slot_availability",
+        )
     if not rows:
         return PublishedFact(
             id=f"slots:{channel.id}:{starts_at.date().isoformat()}",
@@ -734,6 +778,20 @@ def _requested_day(query: str, now: datetime) -> tuple[datetime, datetime] | Non
         return None
     start = datetime.combine(day, time.min, tzinfo=local_zone).astimezone(UTC)
     return start, start + timedelta(days=1)
+
+
+def _requested_slot_time(query: str) -> time | None:
+    """Read an explicit customer clock time without inferring a time of day."""
+
+    normalized = normalize_query(query).translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+    match = re.search(r"(?:ساعت\s*)?(2[0-3]|[01]?\d)(?:\s*[:٫]\s*(\d{2}))?", normalized)
+    if match is None:
+        return None
+    hour = int(match.group(1))
+    minute = int(match.group(2) or "0")
+    if minute > 59:
+        return None
+    return time(hour, minute)
 
 
 def _has_availability_request(query: str) -> bool:

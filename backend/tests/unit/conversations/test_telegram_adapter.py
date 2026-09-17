@@ -83,6 +83,83 @@ async def test_outbound_rejection_is_safe() -> None:
     assert "sensitive" not in caught.value.message
 
 
+@pytest.mark.asyncio
+async def test_connection_failure_is_retryable_without_claiming_delivery() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = TelegramBusinessAdapter(client=client)
+        with pytest.raises(ApplicationError) as caught:
+            await adapter.send_text(
+                token="token", business_connection_id="bc", chat_id=1, text="reply"
+            )
+
+    assert caught.value.code == "TELEGRAM_API_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_explicit_proxy_is_passed_to_the_http_client() -> None:
+    seen: dict[str, object] = {}
+
+    class CapturingClient:
+        async def __aenter__(self) -> "CapturingClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(self, *_: object, **__: object) -> httpx.Response:
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 123}})
+
+    original_client = httpx.AsyncClient
+
+    def capture_client(*args: object, **kwargs: object) -> CapturingClient:
+        seen.update(kwargs)
+        return CapturingClient()
+
+    httpx.AsyncClient = capture_client  # type: ignore[assignment,misc]
+    try:
+        message_id = await TelegramBusinessAdapter(
+            proxy_url="http://proxy.test:8080", trust_env=False
+        ).send_text(token="token", business_connection_id="bc", chat_id=1, text="reply")
+    finally:
+        httpx.AsyncClient = original_client  # type: ignore[assignment,misc]
+
+    assert message_id == 123
+    assert seen == {"trust_env": False, "proxy": "http://proxy.test:8080"}
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_is_retryable() -> None:
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"ok": False, "description": "Too Many Requests"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = TelegramBusinessAdapter(client=client)
+        with pytest.raises(ApplicationError) as caught:
+            await adapter.send_text(
+                token="token", business_connection_id="bc", chat_id=1, text="reply"
+            )
+
+    assert caught.value.code == "TELEGRAM_API_RATE_LIMITED"
+
+
+@pytest.mark.asyncio
+async def test_malformed_success_response_is_treated_as_ambiguous() -> None:
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"not-json")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = TelegramBusinessAdapter(client=client)
+        with pytest.raises(ApplicationError) as caught:
+            await adapter.send_text(
+                token="token", business_connection_id="bc", chat_id=1, text="reply"
+            )
+
+    assert caught.value.code == "TELEGRAM_SEND_OUTCOME_UNKNOWN"
+
+
 def test_streaming_prefixes_are_cumulative_natural_and_bounded() -> None:
     text = "این یک پاسخ بلند و دوستانه برای بررسی رفتار پخش زنده تلگرام است. " * 20
 

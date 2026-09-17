@@ -240,7 +240,8 @@ AD_OPS_LOCAL_STORAGE_PATH=.local/storage
 AD_OPS_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
 AD_OPS_AI_PROVIDER=openai_compatible
 AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL=http://127.0.0.1:8002/v1/chat/completions
-AD_OPS_AI_PRIMARY_MODEL=deepseek-v4-flash
+# Required for OpenAI-compatible endpoints: use the exact model ID that server exposes.
+AD_OPS_AI_PRIMARY_MODEL=your-server-model-id
 AD_OPS_AI_PRIMARY_API_KEY_SECRET_REF=env:PRIMARY_LLM_API_KEY
 AD_OPS_AI_OPENROUTER_MODELS=nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free
 AD_OPS_AI_FALLBACK_MODEL=qwen3.5:9b

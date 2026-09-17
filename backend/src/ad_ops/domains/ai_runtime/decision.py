@@ -3,6 +3,7 @@
 # ruff: noqa: E501
 
 import re
+from collections.abc import Iterable
 from enum import StrEnum
 from typing import Annotated
 
@@ -178,12 +179,46 @@ CONVERSATIONAL_INSTRUCTIONS = (
 )
 
 
+def _is_greeting_only_turn(normalized: str, words: set[str]) -> bool:
+    """Recognize a greeting with optional polite forms of address.
+
+    This deliberately accepts only greeting vocabulary.  A customer can begin a
+    substantive message with ``سلام`` too; that must continue to intent routing
+    instead of being reduced to small talk.
+    """
+
+    greeting_words = {
+        "سلام",
+        "درود",
+        "وقت",
+        "وقتون",
+        "وقتتون",
+        "بخیر",
+        "باشه",
+        "و",
+        "به",
+    }
+    address_words = {"دوست", "عزیز", "گرامی", "بزرگوار", "جناب", "آقای", "خانم"}
+    has_greeting = bool(words & {"سلام", "درود"}) or "وقت بخیر" in normalized
+    return has_greeting and words <= greeting_words | address_words
+
+
+def _normalize_customer_turn(message: str) -> str:
+    """Normalize Arabic variants and Persian joiners before intent matching."""
+
+    return " ".join(
+        re.sub(
+            r"[^\w\s]", " ", message.replace("ي", "ی").replace("ك", "ک").replace("‌", "")
+        )
+        .lower()
+        .split()
+    )
+
+
 def classify_customer_turn(message: str) -> CustomerTurnKind:
     """Classify the current turn only; previous sales context never decides this."""
 
-    normalized = " ".join(
-        re.sub(r"[^\w\s]", " ", message.replace("ي", "ی").replace("ك", "ک")).lower().split()
-    )
+    normalized = _normalize_customer_turn(message)
     policy_markers = ("قانون", "قوانین", "مقررات", "ضوابط", "شرایط", "ممنوع", "مجاز")
     question_markers = ("چه", "چطور", "چگونه", "آیا", "چرا", "کی", "کجا", "چند", "سوال", "سؤال")
     campaign_markers = (
@@ -198,7 +233,6 @@ def classify_customer_turn(message: str) -> CustomerTurnKind:
     words = set(normalized.split())
     if any(marker in normalized for marker in policy_markers):
         return CustomerTurnKind.POLICY_OR_FAQ
-    greeting_words = {"سلام", "درود", "وقت", "بخیر"}
     wellbeing_words = {
         "خوبی",
         "خوبید",
@@ -221,20 +255,27 @@ def classify_customer_turn(message: str) -> CustomerTurnKind:
         "آنلاین هستین",
         "حضور دارید",
     )
-    if words and (
-        normalized in {"سلام", "درود", "وقت بخیر", "سلام وقت بخیر", "سلام وقتتون بخیر"}
-        or any(marker in normalized for marker in waiting_reply_markers)
-        or (
-            ("سلام" in words or "درود" in words or greeting_words.issubset(words))
-            and (not words.isdisjoint(wellbeing_words) or len(words) <= 5)
-        )
-        or ("خوب" in words and not words.isdisjoint(wellbeing_context_words) and len(words) <= 8)
+    if _is_greeting_only_turn(normalized, words):
+        return CustomerTurnKind.CONVERSATIONAL
+    if any(marker in normalized for marker in waiting_reply_markers):
+        return CustomerTurnKind.CONVERSATIONAL
+    if (
+        ("خوب" in words and not words.isdisjoint(wellbeing_context_words) and len(words) <= 8)
         or (not words.isdisjoint(wellbeing_words) and len(words) <= 4)
     ):
         return CustomerTurnKind.CONVERSATIONAL
-    if "یه سوال" in normalized or "یک سوال" in normalized or "می تونم سوال" in normalized:
+    if (
+        "یه سوال" in normalized
+        or "یک سوال" in normalized
+        or "یه سؤال" in normalized
+        or "یک سؤال" in normalized
+        or (
+            {"سوال", "سؤال"}.intersection(words)
+            and ("میتونم" in words or "می تونم" in normalized)
+        )
+    ):
         return CustomerTurnKind.CONVERSATIONAL
-    if any(marker in words for marker in campaign_markers):
+    if any(marker in normalized for marker in campaign_markers):
         return CustomerTurnKind.CAMPAIGN_ENQUIRY
     if "؟" in message or any(marker in words for marker in question_markers):
         return CustomerTurnKind.OTHER_QUESTION
@@ -314,18 +355,9 @@ def safe_fallback_decision(message: str) -> ConversationalDecision:
     """Return an application-owned, non-commercial reply for an unavailable model."""
 
     kind = classify_customer_turn(message)
-    normalized = " ".join(
-        re.sub(r"[^\w\s]", " ", message.replace("ي", "ی").replace("ك", "ک")).lower().split()
-    )
-    is_greeting = normalized in {
-        "سلام",
-        "سلام وقت بخیر",
-        "سلام وقتتون بخیر",
-        "سلام وقتتون بخیر باشه",
-        "وقت بخیر",
-        "درود",
-    }
+    normalized = _normalize_customer_turn(message)
     words = set(normalized.split())
+    is_greeting = _is_greeting_only_turn(normalized, words)
     wellbeing_words = {"خوبی", "خوبید", "خوبین", "چطوری", "چطورید", "احوال", "حالتون"}
     wellbeing_context_words = {"شما", "خودتون", "هستین", "هستید", "هستی", "حال", "احوال"}
     waiting_reply_markers = (
@@ -351,6 +383,8 @@ def safe_fallback_decision(message: str) -> ConversationalDecision:
             "یک سؤال",
             "می تونم سوال",
             "می تونم سؤال",
+            "میتونم سوال",
+            "میتونم سؤال",
             "سوال دارم",
             "سؤال دارم",
         )
@@ -376,6 +410,61 @@ def safe_fallback_decision(message: str) -> ConversationalDecision:
         else QUESTION_HANDOFF
     )
     return SAFE_AUTONOMOUS_FALLBACK_DECISION.model_copy(update={"customer_message": text})
+
+
+def campaign_time_clarification_decision(
+    message: str, recent_messages: tuple[tuple[str, str], ...]
+) -> ConversationalDecision | None:
+    """Ask for a publication time after a customer names a channel and day.
+
+    This is intentionally deterministic and contains no tariff, availability,
+    reservation, or approval claim.  It avoids spending a model call on the
+    common two-turn pattern "channel first, tomorrow second" while preserving
+    the exact time required for a later inventory lookup.
+    """
+
+    normalized = _normalize_customer_turn(message)
+    if "فردا" not in normalized.split() or _contains_publication_time(normalized):
+        return None
+    channel = _customer_named_channel((text for direction, text in recent_messages if direction == "INBOUND"))
+    if channel is None:
+        return None
+    return ConversationalDecision(
+        intent=DecisionIntent.CAMPAIGN_REQUIREMENTS,
+        confidence=1.0,
+        extracted_requirements={"requested_day": "tomorrow", "channel_reference": channel},
+        missing_fields=["publication_time"],
+        next_action=NextAction.ASK_FOR_REQUIREMENTS,
+        requested_tool=None,
+        requires_human=False,
+        risk_level=RiskLevel.LOW,
+        customer_message=(
+            f"حتماً. برای بررسی ظرفیت تبلیغ در کانال {channel} برای فردا، لطفاً ساعت دقیق "
+            "انتشار را بفرمایید؛ مثلاً ۱۰:۰۰ یا ۲۰:۰۰."
+        ),
+    )
+
+
+def _customer_named_channel(messages: Iterable[str]) -> str | None:
+    for message in reversed(tuple(messages)):
+        normalized = " ".join(message.replace("‌", " ").split())
+        match = re.search(
+            r"(?:^|\s)کانال\s+(.+?)(?:\s+(?:میخوام|می خواهم|می‌خواهم|رو|را))?$",
+            normalized,
+        )
+        if match is None:
+            continue
+        candidate = match.group(1).strip(" ،.؟!")
+        if 2 <= len(candidate) <= 80:
+            return candidate
+    return None
+
+
+def _contains_publication_time(normalized: str) -> bool:
+    return bool(
+        re.search(r"(?:ساعت\s*)?[0-2۰-۲]?[0-9۰-۹]\s*[:٫]\s*[0-5۰-۵][0-9۰-۹]", normalized)
+        or re.search(r"ساعت\s+[0-2۰-۲]?[0-9۰-۹](?:\s|$)", normalized)
+    )
 
 
 def unknown_fact_handoff_decision(message: str) -> ConversationalDecision:

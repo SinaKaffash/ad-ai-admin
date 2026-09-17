@@ -92,11 +92,15 @@ class TelegramBusinessAdapter:
         *,
         api_base_url: str = "https://api.telegram.org",
         timeout_seconds: float = 10.0,
+        trust_env: bool = False,
+        proxy_url: str | None = None,
         client: httpx.AsyncClient | None = None,
         sleeper: Sleeper | None = None,
     ) -> None:
         self._api_base_url = api_base_url.rstrip("/")
         self._timeout = timeout_seconds
+        self._trust_env = trust_env
+        self._proxy_url = proxy_url
         self._client = client
         self._sleep = sleeper or asyncio.sleep
 
@@ -199,19 +203,45 @@ class TelegramBusinessAdapter:
             if self._client is not None:
                 response = await self._client.post(url, json=body, timeout=self._timeout)
             else:
-                async with httpx.AsyncClient() as client:
+                async with httpx.AsyncClient(
+                    trust_env=self._trust_env, proxy=self._proxy_url
+                ) as client:
                     response = await client.post(url, json=body, timeout=self._timeout)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            # No HTTP request was established, so a retry cannot duplicate a
+            # customer message. The response engine schedules the retry.
+            logger.warning(
+                "Telegram send could not establish a connection",
+                extra={
+                    "fields": {
+                        "error_code": "TELEGRAM_API_UNAVAILABLE",
+                        "error_type": type(exc).__name__,
+                        "explicit_proxy_configured": self._proxy_url is not None,
+                        "trust_env": self._trust_env,
+                    }
+                },
+            )
+            raise ApplicationError(
+                "TELEGRAM_API_UNAVAILABLE",
+                "Telegram is temporarily unavailable; the reply will be retried.",
+                503,
+            ) from exc
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            # The request may have reached Telegram even though no definitive
+            # result reached us. Never retry automatically in this case.
+            logger.warning(
+                "Telegram send outcome is ambiguous",
+                extra={
+                    "fields": {
+                        "error_code": "TELEGRAM_SEND_OUTCOME_UNKNOWN",
+                        "error_type": type(exc).__name__,
+                    }
+                },
+            )
             raise ApplicationError(
                 "TELEGRAM_SEND_OUTCOME_UNKNOWN",
                 "The reply outcome is unknown and requires human review.",
                 503,
-            ) from exc
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise ApplicationError(
-                "TELEGRAM_API_INVALID_RESPONSE", "Telegram returned an invalid response.", 502
             ) from exc
         if response.status_code >= 500:
             raise ApplicationError(
@@ -219,7 +249,25 @@ class TelegramBusinessAdapter:
                 "The reply outcome is unknown and requires human review.",
                 503,
             )
-        if response.status_code >= 400 or data.get("ok") is not True:
+        if response.status_code == 429:
+            raise ApplicationError(
+                "TELEGRAM_API_RATE_LIMITED",
+                "Telegram temporarily rate-limited the reply; it will be retried.",
+                503,
+            )
+        if response.status_code >= 400:
+            raise ApplicationError("TELEGRAM_API_REJECTED", "Telegram rejected the reply.", 502)
+        try:
+            data = response.json()
+        except ValueError as exc:
+            # A successful status without a readable Telegram result cannot
+            # prove whether the message was accepted.
+            raise ApplicationError(
+                "TELEGRAM_SEND_OUTCOME_UNKNOWN",
+                "The reply outcome is unknown and requires human review.",
+                503,
+            ) from exc
+        if data.get("ok") is not True:
             raise ApplicationError("TELEGRAM_API_REJECTED", "Telegram rejected the reply.", 502)
         message_id = data.get("result", {}).get("message_id")
         if not isinstance(message_id, int):
@@ -306,7 +354,9 @@ class TelegramBusinessAdapter:
             if self._client is not None:
                 response = await self._client.post(url, json=body, timeout=self._timeout)
             else:
-                async with httpx.AsyncClient() as client:
+                async with httpx.AsyncClient(
+                    trust_env=self._trust_env, proxy=self._proxy_url
+                ) as client:
                     response = await client.post(url, json=body, timeout=self._timeout)
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise ApplicationError(

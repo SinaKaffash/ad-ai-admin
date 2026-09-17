@@ -69,6 +69,10 @@ celery_app.conf.update(
             "task": "ad_ops.recover_stuck_response_sends",
             "schedule": 30.0,
         },
+        "recover-confirmed-unavailable-response-sends": {
+            "task": "ad_ops.recover_confirmed_unavailable_response_sends",
+            "schedule": 30.0,
+        },
         "dispatch-publication-outbox": {
             "task": "ad_ops.dispatch_publication_outbox",
             "schedule": 2.0,
@@ -86,6 +90,12 @@ class _TelegramSender:
         self._adapter = TelegramBusinessAdapter(
             api_base_url=settings.telegram_api_base_url,
             timeout_seconds=settings.telegram_http_timeout_seconds,
+            trust_env=settings.telegram_http_trust_env,
+            proxy_url=(
+                settings.telegram_http_proxy_url.get_secret_value()
+                if settings.telegram_http_proxy_url is not None
+                else None
+            ),
         )
         self._secrets = EnvironmentSecretResolver()
 
@@ -142,7 +152,7 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
             customer_model = (
                 settings.customer_openrouter_model_priority[0]
                 if settings.ai_provider == "openrouter"
-                else settings.ai_primary_model
+                else settings.ai_primary_model or ""
                 if settings.ai_provider == "openai_compatible"
                 else settings.customer_model
             )
@@ -173,7 +183,7 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
                     model=(
                         settings.routing_openrouter_model_priority[0]
                         if settings.ai_provider == "openrouter"
-                        else settings.ai_primary_model
+                        else settings.ai_primary_model or ""
                         if settings.ai_provider == "openai_compatible"
                         else settings.ai_routing_model
                     ),
@@ -187,6 +197,12 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
         if operation == "recover":
             return await service.recover_stuck_dispatches(
                 timeout_seconds=settings.response_sending_timeout_seconds
+            )
+        if operation == "recover_unavailable":
+            return await service.recover_confirmed_unavailable_deliveries(
+                recovery_delay_seconds=settings.response_unavailable_recovery_delay_seconds,
+                recovery_window_seconds=settings.response_unavailable_recovery_window_seconds,
+                max_attempts=settings.response_unavailable_recovery_max_attempts,
             )
         assert response_id is not None
         return await service.dispatch(UUID(response_id))
@@ -220,6 +236,11 @@ def dispatch_response(response_id: str) -> None:
 @celery_app.task(name="ad_ops.recover_stuck_response_sends", ignore_result=True)
 def recover_stuck_response_sends() -> None:
     asyncio.run(_with_engine("recover"))
+
+
+@celery_app.task(name="ad_ops.recover_confirmed_unavailable_response_sends", ignore_result=True)
+def recover_confirmed_unavailable_response_sends() -> None:
+    asyncio.run(_with_engine("recover_unavailable"))
 
 
 async def _publishing_operation(operation: str, job_id: str | None = None):  # type: ignore[no-untyped-def]

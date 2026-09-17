@@ -1,4 +1,5 @@
 import hashlib
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -26,6 +27,7 @@ from ad_ops.domains.identity.security import HmacTokenProtector
 from ad_ops.shared.errors import ApplicationError
 
 Clock = Callable[[], datetime]
+logger = logging.getLogger(__name__)
 
 
 _MODE_TRANSITIONS: dict[ConversationMode, frozenset[ConversationMode]] = {
@@ -252,7 +254,18 @@ class WebhookService:
         async with self._uow_factory() as uow:
             result = await uow.ingest(account_id, update, metadata)
             await uow.commit()
-            return result
+        logger.info(
+            "Telegram webhook event ingested",
+            extra={
+                "fields": {
+                    "account_id": str(account_id),
+                    "event_id": str(result.event_id),
+                    "event_type": result.kind.value,
+                    "duplicate": result.duplicate,
+                }
+            },
+        )
+        return result
 
 
 class ReplyService:

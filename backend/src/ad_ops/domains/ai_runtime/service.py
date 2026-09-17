@@ -59,6 +59,23 @@ class ResponseEngine:
             await uow.commit()
             return recovered
 
+    async def recover_confirmed_unavailable_deliveries(
+        self, *, recovery_delay_seconds: int, recovery_window_seconds: int,
+        max_attempts: int, limit: int = 100,
+    ) -> tuple[UUID, ...]:
+        """Reopen only replies proven not to have reached Telegram."""
+        now = self._clock()
+        async with self._uow_factory() as uow:
+            recovered = await uow.recover_confirmed_unavailable_deliveries(
+                now,
+                failed_before=now - timedelta(seconds=recovery_delay_seconds),
+                failed_after=now - timedelta(seconds=recovery_window_seconds),
+                max_attempts=max_attempts,
+                limit=limit,
+            )
+            await uow.commit()
+            return recovered
+
     async def dispatch(self, response_id: UUID) -> DispatchResult:
         now = self._clock()
         async with self._uow_factory() as uow:
