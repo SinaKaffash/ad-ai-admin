@@ -54,6 +54,13 @@ class _BusinessMessage(BaseModel):
     chat: _Chat
     text: str | None = Field(default=None, max_length=4096)
     caption: str | None = Field(default=None, max_length=1024)
+    photo: list[dict[str, Any]] | None = None
+    video: dict[str, Any] | None = None
+    animation: dict[str, Any] | None = None
+    document: dict[str, Any] | None = None
+    audio: dict[str, Any] | None = None
+    voice: dict[str, Any] | None = None
+    media_group_id: str | None = Field(default=None, max_length=256)
     sender: dict[str, Any] | None = Field(default=None, alias="from")
     sender_business_bot: dict[str, Any] | None = None
 
@@ -140,7 +147,7 @@ class TelegramBusinessAdapter:
         message = parsed.business_message or parsed.edited_business_message
         if message is not None:
             text = message.text if message.text is not None else message.caption
-            content_type = "TEXT" if message.text is not None else "CAPTION" if text else "OTHER"
+            content_type = _content_type(message)
             edited = parsed.edited_business_message is not None
             sender_name = None
             if message.sender is not None:
@@ -407,3 +414,29 @@ def telegram_draft_id(response_id: UUID) -> int:
     """Build a stable positive signed-64-bit Telegram draft identifier."""
     value = int.from_bytes(hashlib.sha256(response_id.bytes).digest()[:8], "big")
     return (value & ((1 << 63) - 1)) or 1
+
+
+def _content_type(message: _BusinessMessage) -> str:
+    """Keep Telegram media shape available to downstream creative policy."""
+    if message.text is not None:
+        return "TEXT"
+    media_type = next(
+        (
+            name
+            for name, value in (
+                ("PHOTO", message.photo),
+                ("VIDEO", message.video),
+                ("ANIMATION", message.animation),
+                ("DOCUMENT", message.document),
+                ("AUDIO", message.audio),
+                ("VOICE", message.voice),
+            )
+            if value is not None
+        ),
+        None,
+    )
+    if media_type is not None:
+        prefix = "MEDIA_GROUP_" if message.media_group_id is not None else ""
+        suffix = "_CAPTION" if message.caption is not None else ""
+        return f"{prefix}{media_type}{suffix}"
+    return "CAPTION" if message.caption is not None else "OTHER"

@@ -17,6 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     desc,
     exists,
+    func,
     select,
     text,
 )
@@ -30,6 +31,7 @@ from ad_ops.domains.ai_runtime.autonomy import (
     AutonomyReviewContext,
 )
 from ad_ops.domains.ai_runtime.context import RECENT_MESSAGE_LIMIT
+from ad_ops.domains.ai_runtime.creative_review import CREATIVE_REQUEST_TEXT, is_no_creative_reply
 from ad_ops.domains.ai_runtime.drafting import DecisionTrace
 from ad_ops.domains.ai_runtime.generation import DraftInput, PendingDraft
 from ad_ops.domains.ai_runtime.prompts import PromptVersion
@@ -423,7 +425,11 @@ class SqlAlchemyDraftInputRepository:
             response, conversation, account = joined
             source = (
                 await session.execute(
-                    select(MessageRecord, MessageRevisionRecord.text)
+                    select(
+                        MessageRecord,
+                        MessageRevisionRecord.text,
+                        MessageRevisionRecord.content_type,
+                    )
                     .join(
                         MessageRevisionRecord,
                         (MessageRevisionRecord.message_id == MessageRecord.id)
@@ -444,16 +450,20 @@ class SqlAlchemyDraftInputRepository:
             ).one_or_none()
             if source is None:
                 return None
-            source_message, source_text = source
-            if not source_text:
-                return None
+            source_message, source_text, source_content_type = source
+            # Telegram media can have no caption. A bounded marker preserves
+            # that turn in model context without claiming it contained text.
+            source_text = source_text or "[media without caption]"
             rows = (
                 await session.execute(
                     select(MessageRecord.direction, MessageRevisionRecord.text)
                     .join(
                         MessageRevisionRecord,
                         (MessageRevisionRecord.message_id == MessageRecord.id)
-                        & (MessageRevisionRecord.revision_number == MessageRecord.current_revision),
+                        & (
+                            MessageRevisionRecord.revision_number
+                            == MessageRecord.current_revision
+                        ),
                     )
                     .where(
                         MessageRecord.organization_id == item.organization_id,
@@ -483,10 +493,7 @@ class SqlAlchemyDraftInputRepository:
                     .join(
                         MessageRecord,
                         (MessageRevisionRecord.message_id == MessageRecord.id)
-                        & (
-                            MessageRevisionRecord.revision_number
-                            == MessageRecord.current_revision
-                        ),
+                        & (MessageRevisionRecord.revision_number == MessageRecord.current_revision),
                     )
                     .where(
                         MessageRecord.organization_id == item.organization_id,
@@ -504,6 +511,19 @@ class SqlAlchemyDraftInputRepository:
             customer_channel_history = tuple(
                 row.text for row in reversed(inbound_rows) if row.text
             )
+            prior_inbound_count = await session.scalar(
+                select(func.count())
+                .select_from(MessageRecord)
+                .where(
+                    MessageRecord.organization_id == item.organization_id,
+                    MessageRecord.account_id == conversation.account_id,
+                    MessageRecord.conversation_id == conversation.id,
+                    MessageRecord.platform == "TELEGRAM_BUSINESS",
+                    MessageRecord.direction == "INBOUND",
+                    MessageRecord.id != source_message.id,
+                    MessageRecord.deleted_at.is_(None),
+                )
+            )
             return DraftInput(
                 response_id=response.id,
                 organization_id=response.organization_id,
@@ -514,6 +534,16 @@ class SqlAlchemyDraftInputRepository:
                 account_id=account.id,
                 recent_messages=chronological,
                 customer_message=source_text,
+                customer_content_type=source_content_type,
+                is_first_customer_turn=not bool(prior_inbound_count),
+                banner_was_requested=any(
+                    direction == "OUTBOUND" and CREATIVE_REQUEST_TEXT in text
+                    for direction, text in chronological
+                ),
+                banner_opted_out=any(
+                    direction == "INBOUND" and is_no_creative_reply(text)
+                    for direction, text in chronological
+                ),
                 customer_channel_history=customer_channel_history,
             )
 

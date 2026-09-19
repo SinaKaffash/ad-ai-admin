@@ -45,6 +45,42 @@ def test_malformed_fixture_has_stable_safe_error() -> None:
     assert "not-an-integer" not in caught.value.message
 
 
+@pytest.mark.parametrize(
+    ("message", "expected_content_type"),
+    [
+        ({"photo": [{"file_id": "photo"}], "caption": "متن تبلیغ"}, "PHOTO_CAPTION"),
+        ({"video": {"file_id": "video"}}, "VIDEO"),
+        (
+            {
+                "photo": [{"file_id": "photo"}],
+                "caption": "متن تبلیغ",
+                "media_group_id": "album-1",
+            },
+            "MEDIA_GROUP_PHOTO_CAPTION",
+        ),
+    ],
+)
+def test_media_messages_preserve_type_for_creative_screening(
+    message: dict[str, object], expected_content_type: str
+) -> None:
+    payload = {
+        "update_id": 2001,
+        "business_message": {
+            "message_id": 45,
+            "business_connection_id": "bc_123",
+            "date": 1767225600,
+            "chat": {"id": 998877, "type": "private"},
+            "from": {"id": 445566, "is_bot": False, "first_name": "Customer"},
+            **message,
+        },
+    }
+
+    result = TelegramBusinessAdapter().normalize(json.dumps(payload).encode())
+
+    assert isinstance(result.event, MessageChanged)
+    assert result.event.content_type == expected_content_type
+
+
 @pytest.mark.asyncio
 async def test_outbound_contract_includes_business_connection() -> None:
     seen = {}

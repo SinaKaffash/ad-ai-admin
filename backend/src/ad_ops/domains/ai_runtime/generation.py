@@ -12,6 +12,10 @@ from ad_ops.domains.ai_runtime.context import (
     MessageRole,
     WorkflowFact,
 )
+from ad_ops.domains.ai_runtime.creative_review import (
+    creative_review_decision,
+    review_creative_turn,
+)
 from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
     campaign_time_clarification_decision,
@@ -65,6 +69,10 @@ class DraftInput:
     account_name: str
     recent_messages: tuple[tuple[str, str], ...]
     customer_message: str
+    customer_content_type: str = "TEXT"
+    is_first_customer_turn: bool = False
+    banner_was_requested: bool = False
+    banner_opted_out: bool = False
     account_id: UUID | None = None
     # This is deliberately separate from the short provider conversation window.
     # It contains only customer-authored messages and is used only to resolve a
@@ -105,6 +113,13 @@ class DraftGenerationService:
             if draft_input is None:
                 continue
             facts: tuple[PublishedFact, ...] = ()
+            creative_outcome = review_creative_turn(
+                text=draft_input.customer_message,
+                content_type=draft_input.customer_content_type,
+                is_first_customer_turn=draft_input.is_first_customer_turn,
+                banner_was_requested=draft_input.banner_was_requested,
+                banner_opted_out=draft_input.banner_opted_out,
+            )
             if self._knowledge is not None and draft_input.account_id is not None:
                 # A tariff request often follows the customer's earlier naming of a
                 # channel ("قیمتش را بفرمایید").  Catalog matching must use the
@@ -199,7 +214,18 @@ class DraftGenerationService:
             campaign_time_guidance = campaign_time_clarification_decision(
                 draft_input.customer_message, draft_input.recent_messages
             )
-            if campaign_time_guidance is not None:
+            if creative_outcome is not None:
+                outcome = await self._decisions.decide(
+                    organization_id=draft_input.organization_id,
+                    conversation_id=draft_input.conversation_id,
+                    conversation_version=draft_input.conversation_version,
+                    context=context,
+                    application_decision=creative_review_decision(creative_outcome),
+                    response_category=ResponseCategory.APPLICATION_GUIDANCE,
+                    orchestration_plan=plan.model_dump(mode="json"),
+                    allow_safe_fallback=False,
+                )
+            elif campaign_time_guidance is not None:
                 # Asking for a clock time after the customer gave a channel and
                 # day contains no commercial fact.  Render it locally instead
                 # of consuming a model call, then use the inventory reader only
