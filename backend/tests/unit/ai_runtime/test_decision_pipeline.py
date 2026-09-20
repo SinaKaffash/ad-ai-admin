@@ -356,6 +356,66 @@ async def test_low_risk_conversation_uses_a_pattern_safe_fallback_after_provider
 
 
 @pytest.mark.asyncio
+async def test_persian_wellbeing_greeting_falls_back_after_invalid_provider_output() -> None:
+    organization_id = uuid4()
+    context = make_context("سلام خوبی؟")
+    traces = TraceSink()
+
+    outcome = await DraftDecisionService(
+        DeterministicFakeProvider({provider_key(context): '{"intent":"broken"}'}),
+        registry(organization_id),
+        traces,
+        ProviderConfig(provider="fake", model="v1", config_version="cfg"),
+    ).decide(
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=1,
+        context=context,
+        allow_safe_fallback=True,
+    )
+
+    assert outcome.status is DraftStatus.READY_FOR_REVIEW
+    assert outcome.decision.requires_human is False
+    assert "امیدوارم شما هم خوب باشید" in outcome.decision.customer_message
+    assert outcome.mechanism == "application_safe_fallback"
+    assert traces.records[0].safe_error_code == "AI_OUTPUT_SCHEMA_INVALID"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    (
+        "برای تبلیغ در کانال خبرفوری قیمت چقدر است؟",
+        "برای فردا رزرو قطعی تبلیغ انجام دهید.",
+    ),
+)
+async def test_invalid_provider_output_for_commercial_or_controlled_advertising_remains_review_only(
+    message: str,
+) -> None:
+    organization_id = uuid4()
+    context = make_context(message)
+    traces = TraceSink()
+
+    outcome = await DraftDecisionService(
+        DeterministicFakeProvider({provider_key(context): '{"intent":"broken"}'}),
+        registry(organization_id),
+        traces,
+        ProviderConfig(provider="fake", model="v1", config_version="cfg"),
+    ).decide(
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=1,
+        context=context,
+        # The deterministic lead plan does not allow a fallback for commercial turns.
+        allow_safe_fallback=False,
+    )
+
+    assert outcome.status is DraftStatus.HUMAN_REVIEW_REQUIRED
+    assert outcome.decision == FAIL_CLOSED_DECISION
+    assert traces.records[0].safe_error_code == "AI_OUTPUT_SCHEMA_INVALID"
+
+
+@pytest.mark.asyncio
 async def test_question_invitation_timeout_fallback_is_natural_not_campaign_intake() -> None:
     organization_id = uuid4()
     context = make_context("یه سوال دارم")

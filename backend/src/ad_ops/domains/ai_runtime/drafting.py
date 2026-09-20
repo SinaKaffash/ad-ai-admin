@@ -205,13 +205,15 @@ class DraftDecisionService:
                     error_code = _safe_error_code(exc)
                     error_type = type(exc).__name__[:80]
 
-        # A provider outage must not leave an ordinary greeting or small-talk
-        # turn unanswered. Only the caller's deterministic lead plan may opt
-        # into this non-commercial fallback. Prompt injection, schema/safety
-        # rejection, and any ambiguous or commercial turn remain review-only.
+        # A provider failure or unusable completion must not leave an ordinary
+        # greeting or small-talk turn unanswered. Only the caller's
+        # deterministic lead plan may opt into this non-commercial fallback.
+        # Prompt injection and any ambiguous or commercial turn remain
+        # review-only. The fallback is application-owned and still crosses the
+        # normal autonomy gate before it can be sent.
         if (
             allow_safe_fallback
-            and error_code in {"AI_PROVIDER_TIMEOUT", "AI_PROVIDER_FAILED"}
+            and error_code is not None
             and not _contains_prompt_injection(context)
         ):
             decision = safe_fallback_decision(
