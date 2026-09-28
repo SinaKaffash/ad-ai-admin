@@ -204,7 +204,7 @@ async def test_wellbeing_greeting_uses_customer_model_not_human_review_fallback(
 
 
 @pytest.mark.asyncio
-async def test_catalog_profile_answer_reaches_customer_model_for_grounded_wording() -> None:
+async def test_catalog_profile_answer_is_rendered_from_the_published_fact() -> None:
     response_id = uuid4()
     organization_id = uuid4()
     answer = "اطلاعات منتشرشده کانال:\n«خبرفوری»:\n• تعداد اعضا: 1,234,567"
@@ -254,9 +254,9 @@ async def test_catalog_profile_answer_reaches_customer_model_for_grounded_wordin
 
     assert await service.generate_awaiting() == (response_id,)
     kwargs = decisions.decide.await_args.kwargs
-    assert "application_decision" not in kwargs
-    assert kwargs["context"].approved_knowledge[0].passage_id == "catalog:channel-profile"
-    assert kwargs["context"].approved_knowledge[0].content == answer
+    assert kwargs["application_decision"].customer_message == answer
+    assert kwargs["response_category"].value == "published_answer"
+    assert kwargs["allow_safe_fallback"] is False
     assert autonomy.review.await_args.kwargs["safe_fallback"] is None
 
 
@@ -364,8 +364,7 @@ async def test_published_policy_answer_is_passed_to_the_customer_model() -> None
     service = DraftGenerationService(repository, decisions, autonomy, knowledge=knowledge)
 
     assert await service.generate_awaiting() == (response_id,)
-    assert "application_decision" not in decisions.decide.await_args.kwargs
-    assert decisions.decide.await_args.kwargs["context"].approved_knowledge[0].content == answer
+    assert decisions.decide.await_args.kwargs["application_decision"].customer_message == answer
     assert knowledge.retrieve.await_args.args[2] == draft.customer_message
 
 
@@ -455,8 +454,8 @@ async def test_unmatched_policy_question_uses_immediate_application_fallback() -
     application_decision = decisions.decide.await_args.kwargs["application_decision"]
     assert application_decision.customer_message
     assert decisions.decide.await_args.kwargs["response_category"].value == "knowledge_handoff"
-    assert decisions.decide.await_args.kwargs["context"].workflow_state[2].value is True
+    assert decisions.decide.await_args.kwargs["context"].workflow_state[2].value is False
     handoff = application_decision
-    assert handoff.requires_human
-    assert "سؤال‌تون درباره قوانین درج تبلیغات" in handoff.customer_message
-    assert autonomy.review.await_args.kwargs["safe_fallback"] is None
+    assert not handoff.requires_human
+    assert "روز و ساعت" in handoff.customer_message
+    assert autonomy.review.await_args.kwargs["safe_fallback"] is not None

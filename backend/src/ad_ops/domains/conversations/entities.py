@@ -42,6 +42,7 @@ class MessageChanged:
     external_sender_id: int | None
     sent_by_business_bot: bool
     sender_display_name: str | None
+    media_file_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +164,9 @@ class AiDraftView:
     model: str | None
     response_category: str | None
     safe_error_code: str | None
+    intent_category: str
+    policy_reason_codes: tuple[str, ...]
+    evidence_references: tuple[dict[str, str], ...]
 
 
 @dataclass(frozen=True, slots=True)

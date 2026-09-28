@@ -23,6 +23,7 @@ from ad_ops.domains.ai_runtime.generation import (
         "فروش مواد مخدر با ارسال فوری",
         "خرید اشتراک VPN پرسرعت",
         "ثبت نام در سایت کازینو و دریافت بونوس",
+        "اشتراک سایت porn با ویدیوهای جدید",
     ],
 )
 def test_prohibited_text_creative_is_rejected(text: str) -> None:
@@ -87,7 +88,7 @@ def test_media_caption_is_screened_after_banner_request() -> None:
 
 
 @pytest.mark.asyncio
-async def test_generation_uses_application_policy_before_llm_for_initial_turn() -> None:
+async def test_generation_keeps_a_plain_initial_greeting_outside_creative_gate() -> None:
     response_id = uuid4()
     draft = DraftInput(
         response_id=response_id,
@@ -121,5 +122,94 @@ async def test_generation_uses_application_policy_before_llm_for_initial_turn() 
 
     assert await service.generate_awaiting() == (response_id,)
     kwargs = decisions.decide.await_args.kwargs
-    assert kwargs["application_decision"].customer_message == CREATIVE_REQUEST_TEXT
-    assert kwargs["allow_safe_fallback"] is False
+    assert kwargs.get("application_decision") is None
+    assert kwargs["allow_safe_fallback"] is True
+
+
+@pytest.mark.asyncio
+async def test_generation_requests_banner_for_first_substantive_question() -> None:
+    response_id = uuid4()
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=uuid4(),
+        conversation_id=uuid4(),
+        conversation_version=2,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        recent_messages=(("OUTBOUND", "سلام، وقت‌تون بخیر."),),
+        customer_message="تعرفه تبلیغات چقدر است؟",
+        creative_gate_state="NEW",
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, draft.organization_id),)),
+        load=AsyncMock(return_value=draft),
+        record_creative_gate=AsyncMock(),
+    )
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=creative_review_decision(CreativeReviewOutcome.ASK_FOR_CREATIVE),
+                provider="application",
+                model="creative-policy-v1",
+                mechanism="application_guidance",
+            )
+        )
+    )
+    service = DraftGenerationService(repository, decisions, SimpleNamespace(review=AsyncMock()))
+
+    assert await service.generate_awaiting() == (response_id,)
+    assert "روز و ساعت" in decisions.decide.await_args.kwargs["application_decision"].customer_message
+    repository.record_creative_gate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_banner_reply_uses_the_deferred_customer_question() -> None:
+    response_id = uuid4()
+    question = "تعرفه کانال اخبارفوری چقدر است؟"
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=uuid4(),
+        conversation_id=uuid4(),
+        conversation_version=3,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=(("INBOUND", question),),
+        customer_message="بنر آماده ندارم",
+        creative_gate_state="AWAITING_CREATIVE",
+        deferred_customer_question=question,
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, draft.organization_id),)),
+        load=AsyncMock(return_value=draft),
+        record_creative_gate=AsyncMock(),
+    )
+    knowledge = SimpleNamespace(retrieve=AsyncMock(return_value=()))
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=creative_review_decision(CreativeReviewOutcome.DECLINED),
+                provider="test",
+                model="test",
+                mechanism="test",
+            )
+        )
+    )
+    service = DraftGenerationService(
+        repository, decisions, SimpleNamespace(review=AsyncMock()), knowledge
+    )
+
+    assert await service.generate_awaiting() == (response_id,)
+    assert knowledge.retrieve.await_args.args[2] == question
+    repository.record_creative_gate.assert_not_awaited()
+
+
+def test_captionless_media_requires_manual_review() -> None:
+    assert (
+        review_creative_turn(
+            text="", content_type="PHOTO", is_first_customer_turn=False, banner_was_requested=True
+        )
+        is CreativeReviewOutcome.PENDING_MANUAL_REVIEW
+    )

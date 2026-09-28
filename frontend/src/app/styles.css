@@ -275,6 +275,16 @@ button {
   font-weight: 750;
 }
 
+.slots-page { display: grid; gap: 1rem; }
+.slots-controls, .slots-calendar { display: flex; flex-wrap: wrap; gap: .8rem; align-items: end; }
+.slots-controls label { display: grid; gap: .3rem; color: var(--muted); font-size: .85rem; }
+.slots-controls input, .slots-controls select { min-height: 2.4rem; padding: .4rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--panel); }
+.slots-calendar article { display: grid; gap: .45rem; min-width: 235px; padding: 1rem; border: 1px solid var(--line); border-radius: .7rem; background: var(--panel); }
+.slots-calendar .slot-open { border-inline-start: 4px solid var(--accent); }
+.slots-calendar .slot-busy { border-inline-start: 4px solid #a55732; }
+.slots-list { display: grid; grid-template-columns: 1fr; }
+.slots-list article { grid-template-columns: minmax(220px, 1fr) 130px minmax(120px, auto); align-items: center; }
+
 .catalog-import { display: grid; gap: 20px; max-width: 940px; margin: 28px auto; }
 .import-hero, .import-card, .preview-card { padding: 28px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); }
 .import-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; background: linear-gradient(135deg, #eef6f0, #fff); }

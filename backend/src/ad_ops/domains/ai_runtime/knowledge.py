@@ -166,7 +166,6 @@ class PublishedKnowledgeReader:
                         ChannelRecord.state == "ACTIVE",
                     )
                     .order_by(ChannelRecord.id)
-                    .limit(100)
                 )
             )
             candidates = tuple(
@@ -218,6 +217,25 @@ class PublishedKnowledgeReader:
                     channels = [channel for channel in channels if channel.id in named_channel_ids]
             ids = [c.id for c in channels]
             scored = []
+            general_guidance = (
+                not named_channel_ids
+                and not package_request
+                and not wants_plan
+                and any(marker in query for marker in ("شرایط", "چطور تبلیغ", "چجوری تبلیغ", "راهنمایی", "پیشنهاد", "کانال خوب", "کانال پربازدید"))
+            )
+            if general_guidance:
+                ranked = sorted(
+                    (channel for channel in channels if channel.subscribers is not None),
+                    key=lambda channel: (-channel.subscribers, channel.name, str(channel.id)),
+                )
+                recommended = []
+                for channel in ranked:
+                    if await uow.current(organization_id, channel.id, now):
+                        recommended.append(channel)
+                    if len(recommended) == 3:
+                        break
+                if recommended:
+                    scored.append((35, catalog_recommendations_fact(tuple(recommended))))
             if requested_profile_fields and named_channel_ids:
                 matched_channels = tuple(
                     channel for channel in channels if channel.id in named_channel_ids
@@ -324,7 +342,7 @@ class PublishedKnowledgeReader:
                 if answer:
                     scored.append(
                         (
-                            score,
+                            50 if content.kind == "POLICY" and turn_kind is CustomerTurnKind.POLICY_OR_FAQ else score,
                             PublishedFact(
                                 f"content:{version.id}",
                                 content.channel_id,
@@ -334,6 +352,10 @@ class PublishedKnowledgeReader:
                             ),
                         )
                     )
+            if turn_kind is CustomerTurnKind.POLICY_OR_FAQ and not any(
+                fact.kind == "policy" for _, fact in scored
+            ):
+                scored.append((11, catalog_terms_clarification_fact()))
             if wants_plan:
                 if package_request and not named_package_ids:
                     # No package is a safe match. Do not fall through to the
@@ -1098,6 +1120,36 @@ def catalog_tariff_fact(channel_name: str | None = None) -> PublishedFact:
         "راهنمای تعرفه",
         message,
         "catalog_clarification",
+    )
+
+
+def catalog_recommendations_fact(channels: tuple[ChannelRecord, ...]) -> PublishedFact:
+    """A small, grounded introduction; recorded counts are not live metrics."""
+    lines = [
+        f"• «{channel.name}» — {channel.subscribers:,} عضو ثبت‌شده"
+        for channel in channels
+        if channel.subscribers is not None
+    ]
+    return PublishedFact(
+        "catalog:recommendations",
+        None,
+        "معرفی کانال‌ها",
+        "حتماً راهنمایی‌تون می‌کنم. اول کانال و زمان مناسب رو انتخاب می‌کنیم، بعد تعرفه و ظرفیت منتشرشده رو بررسی می‌کنیم. "
+        "از کانال‌های دارای جایگاه تبلیغاتی، این‌ها بیشترین تعداد اعضای ثبت‌شده رو دارند:\n"
+        + "\n".join(lines)
+        + "\nموضوع تبلیغ‌تون چیه تا گزینه مناسب‌تری پیشنهاد کنم؟",
+        "catalog_guidance",
+        tuple(f"channel:{channel.id}" for channel in channels),
+    )
+
+
+def catalog_terms_clarification_fact() -> PublishedFact:
+    return PublishedFact(
+        "catalog:terms-clarification",
+        None,
+        "راهنمای شروع تبلیغ",
+        "با کمال میل راهنمایی‌تون می‌کنم. کانال و زمان مدنظر رو مشخص می‌کنیم و بعد تعرفه و ظرفیت منتشرشده رو بررسی می‌کنیم. موضوع تبلیغ‌تون چیه؟",
+        "catalog_guidance",
     )
 
 

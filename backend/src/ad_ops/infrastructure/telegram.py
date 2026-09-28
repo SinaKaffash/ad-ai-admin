@@ -172,6 +172,7 @@ class TelegramBusinessAdapter:
                     message.sender.get("id") if message.sender is not None else None,
                     message.sender_business_bot is not None,
                     sender_name,
+                    _media_file_id(message),
                 ),
             )
 
@@ -440,3 +441,13 @@ def _content_type(message: _BusinessMessage) -> str:
         suffix = "_CAPTION" if message.caption is not None else ""
         return f"{prefix}{media_type}{suffix}"
     return "CAPTION" if message.caption is not None else "OTHER"
+
+
+def _media_file_id(message: _BusinessMessage) -> str | None:
+    media = (
+        message.photo[-1] if message.photo else None
+    ) or message.document or message.video or message.animation
+    if not isinstance(media, dict):
+        return None
+    value = media.get("file_id")
+    return value if isinstance(value, str) and 1 <= len(value) <= 512 else None

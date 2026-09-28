@@ -31,7 +31,7 @@ from ad_ops.domains.ai_runtime.autonomy import (
     AutonomyReviewContext,
 )
 from ad_ops.domains.ai_runtime.context import RECENT_MESSAGE_LIMIT
-from ad_ops.domains.ai_runtime.creative_review import CREATIVE_REQUEST_TEXT, is_no_creative_reply
+from ad_ops.domains.ai_runtime.creative_review import CreativeReviewOutcome
 from ad_ops.domains.ai_runtime.drafting import DecisionTrace
 from ad_ops.domains.ai_runtime.generation import DraftInput, PendingDraft
 from ad_ops.domains.ai_runtime.prompts import PromptVersion
@@ -53,6 +53,8 @@ from ad_ops.domains.conversations.persistence import (
     MessageRecord,
     MessageRevisionRecord,
     PendingAiResponseRecord,
+    ProcessingBatchMessageRecord,
+    ProcessingBatchRecord,
 )
 from ad_ops.domains.identity.entities import Principal
 from ad_ops.domains.identity.permissions import Permission
@@ -62,6 +64,7 @@ from ad_ops.domains.identity.persistence import (
     RolePermissionRecord,
     UserRecord,
 )
+from ad_ops.domains.orders.persistence import NotificationOutboxRecord
 from ad_ops.domains.organizations.persistence import OrganizationRecord
 from ad_ops.infrastructure.database import Base, SessionFactory
 from ad_ops.shared.errors import ApplicationError, permission_denied
@@ -82,6 +85,53 @@ class PromptVersionRecord(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     instructions: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class CreativeGateRecord(Base):
+    """Durable per-customer/account creative eligibility state.
+
+    The deferred message reference, rather than copied customer text, keeps the
+    gate auditable and ensures an edited/deleted question cannot be answered.
+    """
+
+    __tablename__ = "customer_creative_gates"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id", "account_id", "customer_id", name="uq_creative_gate_customer"
+        ),
+        ForeignKeyConstraint(
+            ["customer_id", "account_id", "organization_id"],
+            ["customers.id", "customers.account_id", "customers.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["deferred_message_id", "organization_id"],
+            ["messages.id", "messages.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["reviewed_message_id", "organization_id"],
+            ["messages.id", "messages.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "state IN ('NEW', 'AWAITING_CREATIVE', 'EXEMPT', 'ELIGIBLE', "
+            "'PENDING_MANUAL_REVIEW', 'REJECTED')",
+            name="ck_creative_gate_state",
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    customer_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="NEW")
+    deferred_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    deferred_revision: Mapped[int | None] = mapped_column(Integer)
+    reviewed_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    reviewer_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class PromptActivationRecord(Base):
@@ -320,7 +370,8 @@ class SqlAlchemyPromptRegistry:
                     # key makes an in-place deployment safe for organizations
                     # seeded before the LLM-first split.
                     PromptVersionRecord.prompt_key != prompt_key,
-                    desc(PromptActivationRecord.activated_at), desc(PromptActivationRecord.id)
+                    desc(PromptActivationRecord.activated_at),
+                    desc(PromptActivationRecord.id),
                 )
                 .limit(1)
             )
@@ -398,6 +449,102 @@ class SqlAlchemyDraftInputRepository:
             PendingDraft(response_id=row.id, organization_id=row.organization_id) for row in rows
         )
 
+    async def handoff(self, draft: DraftInput, reason: str) -> bool:
+        """Transfer control and enqueue one literal acknowledgement atomically."""
+        now = datetime.now(UTC)
+        async with self._sessions() as session:
+            response = await session.scalar(
+                select(PendingAiResponseRecord)
+                .where(
+                    PendingAiResponseRecord.id == draft.response_id,
+                    PendingAiResponseRecord.organization_id == draft.organization_id,
+                )
+                .with_for_update()
+            )
+            conversation = await session.scalar(
+                select(ConversationRecord)
+                .where(
+                    ConversationRecord.id == draft.conversation_id,
+                    ConversationRecord.organization_id == draft.organization_id,
+                )
+                .with_for_update()
+            )
+            if (
+                response is None
+                or conversation is None
+                or response.state != "AWAITING_POLICY"
+                or conversation.version != draft.conversation_version
+                or conversation.mode not in ("AI_ACTIVE", "AI_DRAFT_ONLY")
+            ):
+                return False
+            conversation.mode = "HUMAN_ACTIVE"
+            conversation.version += 1
+            conversation.updated_at = now
+            for pending in (
+                await session.scalars(
+                    select(PendingAiResponseRecord)
+                    .where(
+                        PendingAiResponseRecord.conversation_id == conversation.id,
+                        PendingAiResponseRecord.id != response.id,
+                        PendingAiResponseRecord.state.in_(
+                            ("AWAITING_POLICY", "PENDING", "SENDING")
+                        ),
+                    )
+                    .with_for_update()
+                )
+            ).all():
+                pending.state = "CANCELLED"
+                pending.cancelled_at = now
+                pending.cancellation_reason = "CONVERSATION_HANDOFF"
+            for batch in (
+                await session.scalars(
+                    select(ProcessingBatchRecord)
+                    .where(
+                        ProcessingBatchRecord.conversation_id == conversation.id,
+                        ProcessingBatchRecord.state == "OPEN",
+                    )
+                    .with_for_update()
+                )
+            ).all():
+                batch.state = "CANCELLED"
+                batch.completed_at = now
+            response.text = (
+                "پیام‌تون دریافت شد. موضوع رو برای بررسی به همکاران ارجاع دادم و "
+                "ادامه گفتگو رو از همین‌جا پیگیری می‌کنیم."
+            )
+            response.state = "PENDING"
+            response.intent_category = "HANDOFF_ACK"
+            response.generated_for_version = conversation.version
+            response.not_before = now
+            response.next_attempt_at = now
+            session.add(
+                AuditEventRecord(
+                    organization_id=draft.organization_id,
+                    actor_user_id=None,
+                    event_type="CONVERSATION_AUTOMATIC_HANDOFF",
+                    outcome="SUCCESS",
+                    target_type="conversation",
+                    target_id=conversation.id,
+                    details={"reason_code": reason, "response_id": str(response.id)},
+                    occurred_at=now,
+                )
+            )
+            session.add(
+                NotificationOutboxRecord(
+                    organization_id=draft.organization_id,
+                    topic="conversation.handoff",
+                    aggregate_type="conversation",
+                    aggregate_id=conversation.id,
+                    payload={"aggregate_id": str(conversation.id), "reason_code": reason},
+                    state="PENDING",
+                    available_at=now,
+                    idempotency_key=f"conversation:{conversation.id}:handoff:{response.id}",
+                    created_at=now,
+                )
+            )
+            await session.commit()
+            return True
+
     async def load(self, item: PendingDraft) -> DraftInput | None:
         async with self._sessions() as session:
             joined = (
@@ -451,25 +598,72 @@ class SqlAlchemyDraftInputRepository:
             if source is None:
                 return None
             source_message, source_text, source_content_type = source
-            # Telegram media can have no caption. A bounded marker preserves
-            # that turn in model context without claiming it contained text.
-            source_text = source_text or "[media without caption]"
+            # Keep an absent media caption empty: creative policy must route it
+            # to manual review rather than treating a synthetic marker as text.
+            source_text = source_text or ""
+            batch_parts: tuple[str, ...] = ()
+            batch_message_ids: tuple[uuid.UUID, ...] = ()
+            if response.batch_id is not None:
+                batch_rows = (
+                    await session.execute(
+                        select(MessageRecord.id, MessageRevisionRecord.text)
+                        .join(
+                            ProcessingBatchMessageRecord,
+                            ProcessingBatchMessageRecord.message_id == MessageRecord.id,
+                        )
+                        .join(
+                            MessageRevisionRecord,
+                            (MessageRevisionRecord.message_id == MessageRecord.id)
+                            & (
+                                MessageRevisionRecord.revision_number
+                                == ProcessingBatchMessageRecord.message_revision
+                            ),
+                        )
+                        .where(
+                            ProcessingBatchMessageRecord.batch_id == response.batch_id,
+                            MessageRecord.organization_id == item.organization_id,
+                            MessageRecord.conversation_id == conversation.id,
+                            MessageRecord.direction == "INBOUND",
+                            MessageRecord.deleted_at.is_(None),
+                        )
+                        .order_by(MessageRecord.external_message_id)
+                    )
+                ).all()
+                batch_message_ids = tuple(row.id for row in batch_rows)
+                batch_parts = tuple(row.text for row in batch_rows if row.text)
+            if batch_parts:
+                source_text = "\n".join(batch_parts)
+            gate = None
+            if conversation.customer_id is not None:
+                gate = await session.scalar(
+                    select(CreativeGateRecord).where(
+                        CreativeGateRecord.organization_id == item.organization_id,
+                        CreativeGateRecord.account_id == conversation.account_id,
+                        CreativeGateRecord.customer_id == conversation.customer_id,
+                    )
+                )
+            deferred_question = None
+            if gate is not None and gate.deferred_message_id is not None:
+                deferred_question = await session.scalar(
+                    select(MessageRevisionRecord.text).where(
+                        MessageRevisionRecord.message_id == gate.deferred_message_id,
+                        MessageRevisionRecord.revision_number == gate.deferred_revision,
+                    )
+                )
             rows = (
                 await session.execute(
                     select(MessageRecord.direction, MessageRevisionRecord.text)
                     .join(
                         MessageRevisionRecord,
                         (MessageRevisionRecord.message_id == MessageRecord.id)
-                        & (
-                            MessageRevisionRecord.revision_number
-                            == MessageRecord.current_revision
-                        ),
+                        & (MessageRevisionRecord.revision_number == MessageRecord.current_revision),
                     )
                     .where(
                         MessageRecord.organization_id == item.organization_id,
                         MessageRecord.account_id == conversation.account_id,
                         MessageRecord.conversation_id == conversation.id,
                         MessageRecord.id != source_message.id,
+                        ~MessageRecord.id.in_(batch_message_ids),
                         MessageRecord.platform == "TELEGRAM_BUSINESS",
                         MessageRecord.external_message_id < source_message.external_message_id,
                         MessageRecord.direction.in_(("INBOUND", "OUTBOUND")),
@@ -508,9 +702,7 @@ class SqlAlchemyDraftInputRepository:
                     .limit(100)
                 )
             ).all()
-            customer_channel_history = tuple(
-                row.text for row in reversed(inbound_rows) if row.text
-            )
+            customer_channel_history = tuple(row.text for row in reversed(inbound_rows) if row.text)
             prior_inbound_count = await session.scalar(
                 select(func.count())
                 .select_from(MessageRecord)
@@ -524,6 +716,19 @@ class SqlAlchemyDraftInputRepository:
                     MessageRecord.deleted_at.is_(None),
                 )
             )
+            prior_fact_clarification_sent = bool(
+                await session.scalar(
+                    select(
+                        exists().where(
+                            PendingAiResponseRecord.organization_id == item.organization_id,
+                            PendingAiResponseRecord.conversation_id == conversation.id,
+                            PendingAiResponseRecord.id != response.id,
+                            PendingAiResponseRecord.intent_category == "FACT_CLARIFICATION",
+                            PendingAiResponseRecord.state == "SENT",
+                        )
+                    )
+                )
+            )
             return DraftInput(
                 response_id=response.id,
                 organization_id=response.organization_id,
@@ -534,18 +739,232 @@ class SqlAlchemyDraftInputRepository:
                 account_id=account.id,
                 recent_messages=chronological,
                 customer_message=source_text,
+                customer_message_parts=batch_parts,
                 customer_content_type=source_content_type,
                 is_first_customer_turn=not bool(prior_inbound_count),
-                banner_was_requested=any(
-                    direction == "OUTBOUND" and CREATIVE_REQUEST_TEXT in text
-                    for direction, text in chronological
-                ),
-                banner_opted_out=any(
-                    direction == "INBOUND" and is_no_creative_reply(text)
-                    for direction, text in chronological
+                banner_was_requested=(gate is not None and gate.state == "AWAITING_CREATIVE"),
+                banner_opted_out=(gate is not None and gate.state == "EXEMPT"),
+                creative_gate_state=gate.state if gate is not None else "NEW",
+                deferred_customer_question=deferred_question,
+                creative_gate_rejection_pending=(
+                    gate is not None
+                    and gate.state == "REJECTED"
+                    and gate.reviewed_message_id == source_message.id
                 ),
                 customer_channel_history=customer_channel_history,
+                prior_fact_clarification_sent=prior_fact_clarification_sent,
             )
+
+    async def record_creative_gate(
+        self, draft: DraftInput, outcome: CreativeReviewOutcome, *, source_is_question: bool
+    ) -> None:
+        """Persist a gate transition under a customer/account row lock.
+
+        The response engine remains idempotent; repeating the same inbound
+        draft leaves a resolved state unchanged.
+        """
+        async with self._sessions() as session, session.begin():
+            conversation = await session.scalar(
+                select(ConversationRecord)
+                .where(
+                    ConversationRecord.id == draft.conversation_id,
+                    ConversationRecord.organization_id == draft.organization_id,
+                    ConversationRecord.version == draft.conversation_version,
+                )
+                .with_for_update()
+            )
+            if conversation is None or conversation.customer_id is None:
+                return
+            source = await session.scalar(
+                select(MessageRecord).where(
+                    MessageRecord.id
+                    == (
+                        await session.scalar(
+                            select(PendingAiResponseRecord.source_message_id).where(
+                                PendingAiResponseRecord.id == draft.response_id,
+                                PendingAiResponseRecord.organization_id == draft.organization_id,
+                            )
+                        )
+                    ),
+                    MessageRecord.organization_id == draft.organization_id,
+                )
+            )
+            if source is None:
+                return
+            gate = await session.scalar(
+                select(CreativeGateRecord)
+                .where(
+                    CreativeGateRecord.organization_id == draft.organization_id,
+                    CreativeGateRecord.account_id == conversation.account_id,
+                    CreativeGateRecord.customer_id == conversation.customer_id,
+                )
+                .with_for_update()
+            )
+            now = datetime.now(UTC)
+            if gate is None:
+                gate = CreativeGateRecord(
+                    organization_id=draft.organization_id,
+                    account_id=conversation.account_id,
+                    customer_id=conversation.customer_id,
+                    state="NEW",
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(gate)
+            if outcome is CreativeReviewOutcome.ASK_FOR_CREATIVE and source_is_question:
+                gate.state = "AWAITING_CREATIVE"
+                gate.deferred_message_id = source.id
+                gate.deferred_revision = source.current_revision
+            elif outcome is CreativeReviewOutcome.DECLINED and gate.state == "AWAITING_CREATIVE":
+                gate.state = "EXEMPT"
+            elif outcome is CreativeReviewOutcome.RECEIVED:
+                gate.state = "ELIGIBLE"
+                gate.reviewed_message_id = source.id
+                gate.reviewed_at = now
+            elif outcome is CreativeReviewOutcome.PROHIBITED:
+                gate.state = "REJECTED"
+                gate.reviewed_message_id = source.id
+                gate.reviewed_at = now
+            elif outcome is CreativeReviewOutcome.PENDING_MANUAL_REVIEW:
+                gate.state = "PENDING_MANUAL_REVIEW"
+                gate.reviewed_message_id = source.id
+            gate.updated_at = now
+
+
+class CreativeGateReviewService:
+    """Tenant-scoped staff resolution for captionless creative reviews."""
+
+    def __init__(self, session_factory: SessionFactory) -> None:
+        self._sessions = session_factory
+
+    async def resolve(
+        self,
+        principal: Principal,
+        conversation_id: uuid.UUID,
+        *,
+        approved: bool,
+        correlation_id: str,
+    ) -> dict[str, object]:
+        async with self._sessions() as session, session.begin():
+            allowed = await session.scalar(
+                select(
+                    exists()
+                    .select_from(RoleAssignmentRecord)
+                    .join(
+                        RolePermissionRecord,
+                        RolePermissionRecord.role_id == RoleAssignmentRecord.role_id,
+                    )
+                    .join(
+                        PermissionRecord, PermissionRecord.id == RolePermissionRecord.permission_id
+                    )
+                    .where(
+                        RoleAssignmentRecord.organization_id == principal.organization_id,
+                        RoleAssignmentRecord.user_id == principal.user_id,
+                        RoleAssignmentRecord.revoked_at.is_(None),
+                        PermissionRecord.code == Permission.CONVERSATION_MANAGE.value,
+                    )
+                )
+            )
+            if not allowed:
+                raise permission_denied()
+            conversation = await session.scalar(
+                select(ConversationRecord)
+                .where(
+                    ConversationRecord.id == conversation_id,
+                    ConversationRecord.organization_id == principal.organization_id,
+                )
+                .with_for_update()
+            )
+            if conversation is None or conversation.customer_id is None:
+                raise ApplicationError(
+                    "CONVERSATION_NOT_FOUND", "The conversation was not found.", 404
+                )
+            gate = await session.scalar(
+                select(CreativeGateRecord)
+                .where(
+                    CreativeGateRecord.organization_id == principal.organization_id,
+                    CreativeGateRecord.account_id == conversation.account_id,
+                    CreativeGateRecord.customer_id == conversation.customer_id,
+                )
+                .with_for_update()
+            )
+            if gate is None:
+                raise ApplicationError(
+                    "CREATIVE_GATE_NOT_FOUND", "No creative review is pending.", 404
+                )
+            if gate.state != "PENDING_MANUAL_REVIEW":
+                return {"conversation_id": conversation_id, "state": gate.state, "duplicate": True}
+            gate.state = "ELIGIBLE" if approved else "REJECTED"
+            gate.reviewer_user_id = principal.user_id
+            gate.reviewed_at = gate.updated_at = datetime.now(UTC)
+            session.add(
+                AuditEventRecord(
+                    organization_id=principal.organization_id,
+                    actor_user_id=principal.user_id,
+                    event_type="CREATIVE_GATE_APPROVED" if approved else "CREATIVE_GATE_REJECTED",
+                    outcome="SUCCESS",
+                    target_type="conversation",
+                    target_id=conversation_id,
+                    correlation_id=correlation_id,
+                    details={"gate_id": str(gate.id)},
+                )
+            )
+            if (
+                approved
+                and gate.deferred_message_id is not None
+                and gate.deferred_revision is not None
+            ):
+                existing = await session.scalar(
+                    select(PendingAiResponseRecord.id).where(
+                        PendingAiResponseRecord.organization_id == principal.organization_id,
+                        PendingAiResponseRecord.conversation_id == conversation_id,
+                        PendingAiResponseRecord.source_message_id == gate.deferred_message_id,
+                        PendingAiResponseRecord.source_message_revision == gate.deferred_revision,
+                        PendingAiResponseRecord.state.in_(
+                            ("AWAITING_POLICY", "PENDING", "SENDING")
+                        ),
+                    )
+                )
+                if existing is None:
+                    session.add(
+                        PendingAiResponseRecord(
+                            organization_id=principal.organization_id,
+                            conversation_id=conversation_id,
+                            generated_for_version=conversation.version,
+                            source_message_id=gate.deferred_message_id,
+                            source_message_revision=gate.deferred_revision,
+                            text="",
+                            not_before=datetime.now(UTC),
+                            state="AWAITING_POLICY",
+                            created_at=datetime.now(UTC),
+                            intent_category="GENERAL",
+                        )
+                    )
+            elif not approved and gate.reviewed_message_id is not None:
+                reviewed = await session.scalar(
+                    select(MessageRecord)
+                    .where(
+                        MessageRecord.id == gate.reviewed_message_id,
+                        MessageRecord.organization_id == principal.organization_id,
+                    )
+                    .with_for_update()
+                )
+                if reviewed is not None:
+                    session.add(
+                        PendingAiResponseRecord(
+                            organization_id=principal.organization_id,
+                            conversation_id=conversation_id,
+                            generated_for_version=conversation.version,
+                            source_message_id=reviewed.id,
+                            source_message_revision=reviewed.current_revision,
+                            text="",
+                            not_before=datetime.now(UTC),
+                            state="AWAITING_POLICY",
+                            created_at=datetime.now(UTC),
+                            intent_category="GENERAL",
+                        )
+                    )
+            return {"conversation_id": conversation_id, "state": gate.state, "duplicate": False}
 
 
 class SqlAlchemyAutonomyUnitOfWork:
@@ -685,6 +1104,11 @@ class SqlAlchemyAutonomyUnitOfWork:
         )
         self.session.add(record)
         response.text = candidate.decision.customer_message
+        if (
+            candidate.decision.intent.value == "clarification"
+            and candidate.decision.missing_fields
+        ):
+            response.intent_category = "FACT_CLARIFICATION"
         response.autonomy_decision_id = result.id
         response.state = {
             AutonomyDisposition.AUTO_SEND: "PENDING",

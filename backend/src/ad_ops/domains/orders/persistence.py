@@ -272,6 +272,7 @@ class ReceiptRecord(Base):
         UniqueConstraint("id", "organization_id"),
         UniqueConstraint("organization_id", "idempotency_key"),
         UniqueConstraint("organization_id", "object_key"),
+        Index("uq_receipt_source_message", "organization_id", "source_message_id", unique=True),
         CheckConstraint(
             "state IN ('AWAITING_REVIEW', 'APPROVED', 'REJECTED')", name="ck_receipt_state"
         ),
@@ -290,8 +291,11 @@ class ReceiptRecord(Base):
     content_type: Mapped[str] = mapped_column(String(80), nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    uploaded_by_user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    uploaded_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=True
+    )
+    source_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("messages.id", ondelete="RESTRICT"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)

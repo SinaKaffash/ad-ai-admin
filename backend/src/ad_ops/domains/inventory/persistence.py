@@ -34,10 +34,12 @@ from ad_ops.domains.identity.persistence import (
 from ad_ops.domains.inventory.entities import (
     BlockState,
     BlockView,
+    ClaimType,
     HoldState,
     HoldView,
     ReservationState,
     ReservationView,
+    SlotCalendarView,
     SlotState,
     SlotView,
 )
@@ -278,6 +280,18 @@ class SqlAlchemyInventoryUnitOfWork:
             raise ApplicationError("HOLD_NOT_FOUND", "Hold was not found.", 404)
         return value
 
+    async def channel_for_block(self, organization_id: uuid.UUID, block_id: uuid.UUID) -> uuid.UUID:
+        value = await self.session.scalar(
+            select(InventorySlotRecord.channel_id)
+            .join(SlotBlockRecord, SlotBlockRecord.slot_id == InventorySlotRecord.id)
+            .where(
+                SlotBlockRecord.id == block_id, SlotBlockRecord.organization_id == organization_id
+            )
+        )
+        if value is None:
+            raise ApplicationError("BLOCK_NOT_FOUND", "Block was not found.", 404)
+        return value
+
     async def create_slot(
         self,
         organization_id: uuid.UUID,
@@ -343,6 +357,59 @@ class SqlAlchemyInventoryUnitOfWork:
                 hold = await self.session.get(SlotHoldRecord, claim.claim_id)
                 available = hold is not None and hold.state == "ACTIVE" and hold.expires_at <= now
             result.append(self._slot(slot, available))
+        return tuple(result)
+
+    async def list_slots(
+        self,
+        organization_id: uuid.UUID,
+        channel_id: uuid.UUID,
+        starts_at: datetime,
+        ends_at: datetime,
+        now: datetime,
+    ) -> tuple[SlotCalendarView, ...]:
+        slots = (
+            await self.session.scalars(
+                select(InventorySlotRecord)
+                .where(
+                    InventorySlotRecord.organization_id == organization_id,
+                    InventorySlotRecord.channel_id == channel_id,
+                    InventorySlotRecord.starts_at < ends_at,
+                    InventorySlotRecord.ends_at > starts_at,
+                )
+                .order_by(InventorySlotRecord.starts_at)
+            )
+        ).all()
+        result: list[SlotCalendarView] = []
+        for slot in slots:
+            claim = await self.session.get(SlotClaimRecord, slot.id)
+            if claim is not None and claim.claim_type == "HOLD":
+                await self._clear_expired_claim(slot, now)
+                claim = await self.session.get(SlotClaimRecord, slot.id)
+            hold = (
+                await self.session.get(SlotHoldRecord, claim.claim_id)
+                if claim and claim.claim_type == "HOLD"
+                else None
+            )
+            block = (
+                await self.session.get(SlotBlockRecord, claim.claim_id)
+                if claim and claim.claim_type == "BLOCK"
+                else None
+            )
+            result.append(
+                SlotCalendarView(
+                    slot.id,
+                    slot.channel_id,
+                    slot.starts_at,
+                    slot.ends_at,
+                    SlotState(slot.state),
+                    slot.revision,
+                    claim is None and slot.state == "OPEN",
+                    ClaimType(claim.claim_type) if claim else None,
+                    claim.claim_id if claim else None,
+                    hold.expires_at if hold else None,
+                    block.reason if block else None,
+                )
+            )
         return tuple(result)
 
     async def create_hold(
@@ -492,6 +559,25 @@ class SqlAlchemyInventoryUnitOfWork:
         )
         await self.session.flush()
         return self._block(row)
+
+    async def release_block(
+        self, organization_id: uuid.UUID, block_id: uuid.UUID, now: datetime
+    ) -> BlockView:
+        block = await self.session.scalar(
+            select(SlotBlockRecord)
+            .where(
+                SlotBlockRecord.id == block_id, SlotBlockRecord.organization_id == organization_id
+            )
+            .with_for_update()
+        )
+        if block is None:
+            raise ApplicationError("BLOCK_NOT_FOUND", "Block was not found.", 404)
+        await self._slot_locked(organization_id, block.slot_id)
+        if block.state == "ACTIVE":
+            block.state = "RELEASED"
+            await self._delete_claim(block.slot_id, "BLOCK", block.id)
+            await self.session.flush()
+        return self._block(block)
 
     async def append_audit(self, event: AuditEvent) -> None:
         values: dict[str, Any] = {

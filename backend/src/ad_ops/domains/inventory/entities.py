@@ -44,6 +44,30 @@ class SlotView:
 
 
 @dataclass(frozen=True, slots=True)
+class SlotCalendarView:
+    id: UUID
+    channel_id: UUID
+    starts_at: datetime
+    ends_at: datetime
+    state: SlotState
+    revision: int
+    available: bool
+    claim_type: ClaimType | None
+    claim_id: UUID | None
+    claim_expires_at: datetime | None
+    block_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class IntervalAvailabilityView:
+    channel_id: UUID
+    starts_at: datetime
+    ends_at: datetime
+    status: str
+    slots: tuple[SlotCalendarView, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class HoldView:
     id: UUID
     slot_id: UUID

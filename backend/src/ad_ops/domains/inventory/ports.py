@@ -5,7 +5,13 @@ from uuid import UUID
 
 from ad_ops.domains.audit.entities import AuditEvent
 from ad_ops.domains.identity.permissions import Permission
-from ad_ops.domains.inventory.entities import BlockView, HoldView, ReservationView, SlotView
+from ad_ops.domains.inventory.entities import (
+    BlockView,
+    HoldView,
+    ReservationView,
+    SlotCalendarView,
+    SlotView,
+)
 
 
 class InventoryUnitOfWork(Protocol):
@@ -27,6 +33,14 @@ class InventoryUnitOfWork(Protocol):
         ends_at: datetime,
         now: datetime,
     ) -> tuple[SlotView, ...]: ...
+    async def list_slots(
+        self,
+        organization_id: UUID,
+        channel_id: UUID,
+        starts_at: datetime,
+        ends_at: datetime,
+        now: datetime,
+    ) -> tuple[SlotCalendarView, ...]: ...
     async def create_hold(
         self,
         organization_id: UUID,
@@ -56,6 +70,10 @@ class InventoryUnitOfWork(Protocol):
         idempotency_key: str,
         request_hash: str,
         now: datetime,
+    ) -> BlockView: ...
+    async def channel_for_block(self, organization_id: UUID, block_id: UUID) -> UUID: ...
+    async def release_block(
+        self, organization_id: UUID, block_id: UUID, now: datetime
     ) -> BlockView: ...
     async def append_audit(self, event: AuditEvent) -> None: ...
     async def commit(self) -> None: ...

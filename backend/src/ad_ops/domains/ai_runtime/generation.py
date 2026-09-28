@@ -13,12 +13,15 @@ from ad_ops.domains.ai_runtime.context import (
     WorkflowFact,
 )
 from ad_ops.domains.ai_runtime.creative_review import (
+    CreativeReviewOutcome,
     creative_review_decision,
-    review_creative_turn,
+    is_no_creative_reply,
 )
 from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
+    CustomerTurnKind,
     campaign_time_clarification_decision,
+    classify_customer_turn,
     safe_fallback_decision,
     unknown_fact_handoff_decision,
 )
@@ -28,9 +31,14 @@ from ad_ops.domains.ai_runtime.knowledge import (
     PublishedKnowledgeReader,
     bind_published_answer,
 )
-from ad_ops.domains.ai_runtime.orchestration import LeadAction, LeadOrchestrator
+from ad_ops.domains.ai_runtime.orchestration import (
+    LeadAction,
+    LeadOrchestrator,
+    human_handoff_reason,
+)
 from ad_ops.domains.ai_runtime.ports import PromptRegistry
 from ad_ops.domains.ai_runtime.provider import AIProvider, ProviderConfig
+from ad_ops.infrastructure.logging import CORRELATION_ID
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +53,13 @@ _DIRECT_CATALOG_TARIFF_FACT_KINDS = frozenset(
         "plan",
         "catalog_summary",
         "catalog_package_summary",
+        "catalog_guidance",
+        "catalog_clarification",
+        "catalog_package_unavailable",
+        "catalog_channel_summary",
+        "channel",
+        "faq",
+        "policy",
     }
 )
 _DIRECT_LIVE_FACT_KINDS = frozenset({"slot_availability"})
@@ -69,20 +84,36 @@ class DraftInput:
     account_name: str
     recent_messages: tuple[tuple[str, str], ...]
     customer_message: str
+    customer_message_parts: tuple[str, ...] = ()
     customer_content_type: str = "TEXT"
     is_first_customer_turn: bool = False
     banner_was_requested: bool = False
     banner_opted_out: bool = False
+    # Repository-loaded inbound drafts explicitly use NEW for an un-gated
+    # customer. This compatibility default keeps other application callers
+    # from accidentally starting a gate without persisted state.
+    creative_gate_state: str = "ELIGIBLE"
+    deferred_customer_question: str | None = None
+    creative_gate_rejection_pending: bool = False
     account_id: UUID | None = None
     # This is deliberately separate from the short provider conversation window.
     # It contains only customer-authored messages and is used only to resolve a
     # clearly referential catalog question to its most recently named channel.
     customer_channel_history: tuple[str, ...] = ()
+    # Only true after a previous missing-fact clarification was delivered.
+    # A second unresolved factual turn is handed to a person instead of
+    # asking the customer to repeat themselves indefinitely.
+    prior_fact_clarification_sent: bool = False
 
 
 class DraftInputRepository(Protocol):
     async def awaiting(self, limit: int) -> tuple[PendingDraft, ...]: ...
     async def load(self, item: PendingDraft) -> DraftInput | None: ...
+    async def handoff(self, draft: DraftInput, reason: str) -> bool: ...
+
+    async def record_creative_gate(
+        self, draft: DraftInput, outcome: CreativeReviewOutcome, *, source_is_question: bool
+    ) -> None: ...
 
 
 class DraftGenerationService:
@@ -112,13 +143,46 @@ class DraftGenerationService:
             draft_input = await self._repository.load(pending)
             if draft_input is None:
                 continue
+            CORRELATION_ID.set(str(draft_input.conversation_id))
+            handoff_reason = human_handoff_reason(draft_input.customer_message)
+            if handoff_reason is not None:
+                handoff = getattr(self._repository, "handoff", None)
+                if handoff is not None and await handoff(draft_input, handoff_reason):
+                    generated.append(draft_input.response_id)
+                    continue
             facts: tuple[PublishedFact, ...] = ()
-            creative_outcome = review_creative_turn(
-                text=draft_input.customer_message,
-                content_type=draft_input.customer_content_type,
-                is_first_customer_turn=draft_input.is_first_customer_turn,
-                banner_was_requested=draft_input.banner_was_requested,
-                banner_opted_out=draft_input.banner_opted_out,
+            source_is_question = (
+                classify_customer_turn(draft_input.customer_message)
+                is not CustomerTurnKind.CONVERSATIONAL
+            )
+            # Sales questions must be handled even when no banner exists. Creative
+            # screening belongs to a later submission, not the first enquiry.
+            creative_outcome: CreativeReviewOutcome | None = None
+            if creative_outcome is not None:
+                recorder = getattr(self._repository, "record_creative_gate", None)
+                if recorder is not None:
+                    await recorder(
+                        draft_input, creative_outcome, source_is_question=source_is_question
+                    )
+            effective_question = (
+                draft_input.deferred_customer_question
+                if (
+                    is_no_creative_reply(draft_input.customer_message)
+                    and draft_input.deferred_customer_question
+                )
+                else "\n".join(
+                    dict.fromkeys(
+                        part.strip()
+                        for part in (
+                            draft_input.deferred_customer_question,
+                            draft_input.customer_message,
+                        )
+                        if part and part.strip()
+                    )
+                )
+                if creative_outcome
+                in {CreativeReviewOutcome.DECLINED, CreativeReviewOutcome.RECEIVED}
+                else draft_input.customer_message
             )
             if self._knowledge is not None and draft_input.account_id is not None:
                 # A tariff request often follows the customer's earlier naming of a
@@ -133,11 +197,11 @@ class DraftGenerationService:
                         if direction == "INBOUND"
                     )
                 if not catalog_query:
-                    catalog_query = draft_input.customer_message
+                    catalog_query = effective_question
                 facts = await self._knowledge.retrieve(
                     draft_input.organization_id,
                     draft_input.account_id,
-                    draft_input.customer_message,
+                    effective_question,
                     channel_context=catalog_query,
                     conversation_id=draft_input.conversation_id,
                 )
@@ -151,15 +215,24 @@ class DraftGenerationService:
                         }
                     },
                 )
-            plan = self._lead.plan(draft_input.customer_message, facts)
+            plan = self._lead.plan(effective_question, facts)
             missing_fact_fallback = (
-                not facts and plan.action is LeadAction.WRITE_REPLY and plan.requires_human
+                not facts
+                and plan.action is LeadAction.WRITE_REPLY
+                and plan.reason in {"authoritative_answer_missing", "lead_model_unavailable"}
             )
+            if missing_fact_fallback and draft_input.prior_fact_clarification_sent:
+                handoff = getattr(self._repository, "handoff", None)
+                if handoff is not None and await handoff(
+                    draft_input, "AUTHORITATIVE_FACT_UNRESOLVED_AFTER_CLARIFICATION"
+                ):
+                    generated.append(draft_input.response_id)
+                    continue
             if not missing_fact_fallback:
                 plan = await self._lead.refine_ambiguous(
                     plan,
                     organization_id=draft_input.organization_id,
-                    message=draft_input.customer_message,
+                    message=effective_question,
                     provider=self._routing_provider,
                     prompts=self._routing_prompts,
                     config=self._routing_config,
@@ -192,6 +265,7 @@ class DraftGenerationService:
                     WorkflowFact(name="lead_action", value=plan.action.value),
                     WorkflowFact(name="lead_requires_human", value=plan.requires_human),
                     WorkflowFact(name="lead_reason", value=plan.reason),
+                    WorkflowFact(name="creative_gate_state", value=draft_input.creative_gate_state),
                 ),
                 live_tool_facts=(),
                 approved_knowledge=tuple(f.passage() for f in facts_for_context),
@@ -207,14 +281,21 @@ class DraftGenerationService:
                     for direction, text in draft_input.recent_messages
                 ),
                 older_summary=None,
-                customer_message_batch=(
-                    ContextMessage(role=MessageRole.CUSTOMER, text=draft_input.customer_message),
+                customer_message_batch=tuple(
+                    ContextMessage(role=MessageRole.CUSTOMER, text=part)
+                    for part in (
+                        draft_input.customer_message_parts
+                        or (effective_question or "[media without caption]",)
+                    )
                 ),
             )
             campaign_time_guidance = campaign_time_clarification_decision(
-                draft_input.customer_message, draft_input.recent_messages
+                effective_question, draft_input.recent_messages
             )
-            if creative_outcome is not None:
+            if creative_outcome is not None and creative_outcome not in {
+                CreativeReviewOutcome.DECLINED,
+                CreativeReviewOutcome.RECEIVED,
+            }:
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,
                     conversation_id=draft_input.conversation_id,
@@ -246,9 +327,7 @@ class DraftGenerationService:
                     conversation_id=draft_input.conversation_id,
                     conversation_version=draft_input.conversation_version,
                     context=context,
-                    application_decision=unknown_fact_handoff_decision(
-                        draft_input.customer_message
-                    ),
+                    application_decision=unknown_fact_handoff_decision(effective_question),
                     response_category=ResponseCategory.KNOWLEDGE_HANDOFF,
                     orchestration_plan=plan.model_dump(mode="json"),
                     allow_safe_fallback=False,
@@ -261,6 +340,15 @@ class DraftGenerationService:
                 application_decision, _ = bind_published_answer(
                     FAIL_CLOSED_DECISION, (direct_fact,)
                 )
+                if creative_outcome is CreativeReviewOutcome.RECEIVED:
+                    application_decision = application_decision.model_copy(
+                        update={
+                            "customer_message": (
+                                "پست شما در بررسی اولیه تأیید شد.\n"
+                                f"{application_decision.customer_message}"
+                            )
+                        }
+                    )
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,
                     conversation_id=draft_input.conversation_id,
@@ -279,9 +367,7 @@ class DraftGenerationService:
                     context=context,
                     orchestration_plan=plan.model_dump(mode="json"),
                     allow_safe_fallback=(
-                        plan.action is LeadAction.WRITE_REPLY
-                        and not plan.requires_human
-                        and plan.turn_kind.value == "conversational"
+                        plan.action is LeadAction.WRITE_REPLY and not facts_for_context
                     ),
                 )
             # Facts remain application-authoritative, but the customer writer
@@ -309,11 +395,7 @@ class DraftGenerationService:
                 # rollout, and conversation version under its database lock.
                 safe_fallback=(
                     safe_fallback_decision(draft_input.customer_message)
-                    if (
-                        plan.action is LeadAction.WRITE_REPLY
-                        and plan.turn_kind.value == "conversational"
-                        and not facts_for_context
-                    )
+                    if (plan.action is LeadAction.WRITE_REPLY and not facts_for_context)
                     else None
                 ),
             )

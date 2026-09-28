@@ -11,6 +11,7 @@ export const navItems = [
   ["/channels", "کانال‌ها"],
   ["/plans", "طرح‌های تبلیغاتی"],
   ["/packages", "پکیج‌ها"],
+  ["/slots", "جایگاه‌ها"],
   ["/knowledge", "دانش تأییدشده"],
   ["/catalog-import", "ورود کاتالوگ تلگرام"],
   ["/sales", "فروش"],

@@ -88,6 +88,9 @@ class AiDraftResponse(BaseModel):
     model: str | None
     response_category: str | None
     safe_error_code: str | None
+    intent_category: str
+    policy_reason_codes: list[str]
+    evidence_references: list[dict[str, str]]
 
 
 class ConversationDetailResponse(BaseModel):
@@ -116,6 +119,16 @@ class TransitionResponse(BaseModel):
     mode: ConversationMode
     version: int
     cancelled_ai_responses: int
+
+
+class CreativeReviewRequest(BaseModel):
+    approved: bool
+
+
+class CreativeReviewResponse(BaseModel):
+    conversation_id: UUID
+    state: str
+    duplicate: bool = False
 
 
 @router.get("", response_model=ConversationPageResponse)
@@ -233,6 +246,20 @@ async def release(
 ) -> object:
     require_csrf(request, principal, csrf)
     return await inbox(request).release(principal, conversation_id, body.mode, CORRELATION_ID.get())
+
+
+@router.post("/{conversation_id}/creative-review", response_model=CreativeReviewResponse)
+async def resolve_creative_review(
+    conversation_id: UUID,
+    body: CreativeReviewRequest,
+    request: Request,
+    principal: CurrentPrincipal,
+    csrf: Annotated[str | None, Header(alias="X-CSRF-Token")] = None,
+) -> object:
+    require_csrf(request, principal, csrf)
+    return await cast(ApiServices, request.app.state.api_services).creative_gate_reviews.resolve(
+        principal, conversation_id, approved=body.approved, correlation_id=CORRELATION_ID.get()
+    )
 
 
 @router.post("/{conversation_id}/replies", response_model=ReplyResponse)

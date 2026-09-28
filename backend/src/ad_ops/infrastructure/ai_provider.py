@@ -24,7 +24,7 @@ def build_ai_provider(
         )
     if settings.ai_provider in {"openai_compatible", "openrouter"}:
         attempts: list[tuple[AIProvider, ProviderConfig]] = []
-        if settings.ai_provider == "openai_compatible":
+        if settings.ai_provider == "openai_compatible" and settings.ai_primary_model:
             try:
                 secret = EnvironmentSecretResolver().resolve(settings.ai_primary_api_key_secret_ref)
             except ApplicationError as exc:
@@ -46,6 +46,13 @@ def build_ai_provider(
                         _config("openai_compatible", settings.ai_primary_model or ""),
                     )
                 )
+        elif settings.ai_provider == "openai_compatible":
+            logger.info(
+                "Primary AI endpoint skipped because no model is configured",
+                extra={
+                    "fields": {"provider": "openai_compatible", "reason": "PRIMARY_MODEL_MISSING"}
+                },
+            )
         try:
             secret = EnvironmentSecretResolver().resolve(settings.ai_api_key_secret_ref)
         except ApplicationError as exc:

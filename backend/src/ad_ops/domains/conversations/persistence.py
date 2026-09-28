@@ -338,6 +338,7 @@ class MessageRevisionRecord(Base):
     revision_number: Mapped[int] = mapped_column(Integer, primary_key=True)
     text: Mapped[str | None] = mapped_column(Text)
     content_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    media_file_id: Mapped[str | None] = mapped_column(String(512))
     external_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -785,6 +786,7 @@ class SqlAlchemyConversationUnitOfWork:
                 revision_number=row.current_revision,
                 text=event.text,
                 content_type=event.content_type,
+                media_file_id=event.media_file_id,
                 external_date=event.occurred_at,
                 recorded_at=now,
             )
@@ -1196,6 +1198,8 @@ class SqlAlchemyConversationUnitOfWork:
                     DecisionTraceRecord.model,
                     DecisionTraceRecord.response_category,
                     DecisionTraceRecord.safe_error_code,
+                    AutonomyDecisionRecord.reason_codes,
+                    AutonomyDecisionRecord.evidence_references,
                 )
                 .outerjoin(
                     AutonomyDecisionRecord,
@@ -1236,8 +1240,19 @@ class SqlAlchemyConversationUnitOfWork:
                     model,
                     response_category,
                     safe_error_code,
+                    item.intent_category,
+                    tuple(reason_codes or ()),
+                    tuple(evidence_references or ()),
                 )
-                for item, provider, model, response_category, safe_error_code in ai_drafts
+                for (
+                    item,
+                    provider,
+                    model,
+                    response_category,
+                    safe_error_code,
+                    reason_codes,
+                    evidence_references,
+                ) in ai_drafts
             ),
             page_rows[-1].id if len(rows) > limit else None,
         )
@@ -1757,7 +1772,7 @@ class SqlAlchemyConversationUnitOfWork:
                 MessagingAccountRecord, MessagingAccountRecord.id == ConversationRecord.account_id
             )
             .join(OrganizationRecord, OrganizationRecord.id == ConversationRecord.organization_id)
-            .join(
+            .outerjoin(
                 AutonomyDecisionRecord,
                 (AutonomyDecisionRecord.id == response.autonomy_decision_id)
                 & (AutonomyDecisionRecord.response_id == response.id)
@@ -1767,7 +1782,19 @@ class SqlAlchemyConversationUnitOfWork:
                 ConversationRecord.id == response.conversation_id,
                 ConversationRecord.organization_id == response.organization_id,
             )
-            .with_for_update()
+            # The autonomy decision is optional for a handoff acknowledgement.
+            # PostgreSQL cannot lock the nullable side of this outer join, so
+            # explicitly lock every required dispatch dependency instead.
+            # The response row was locked above in this same transaction.
+            .with_for_update(
+                of=(
+                    ConversationRecord,
+                    MessageRecord,
+                    BusinessConnectionRecord,
+                    MessagingAccountRecord,
+                    OrganizationRecord,
+                )
+            )
         )
         joined = result.one_or_none()
         reason = None
@@ -1775,27 +1802,30 @@ class SqlAlchemyConversationUnitOfWork:
             reason = "AI_SOURCE_MESSAGE_UNAVAILABLE"
         else:
             conversation, source, connection, account, organization, autonomy = joined
+            handoff_ack = response.intent_category == "HANDOFF_ACK"
             if response.cancelled_at is not None:
                 reason = "AI_RESPONSE_CANCELLED"
             elif response.not_before > now or (
                 response.next_attempt_at and response.next_attempt_at > now
             ):
                 return None
-            elif conversation.mode != ConversationMode.AI_ACTIVE.value:
+            elif handoff_ack and conversation.mode != ConversationMode.HUMAN_ACTIVE.value:
+                reason = "HANDOFF_CONTROL_LOST"
+            elif not handoff_ack and conversation.mode != ConversationMode.AI_ACTIVE.value:
                 reason = "AI_CONTROL_LOST"
-            elif not organization.autonomous_messaging_enabled:
+            elif not handoff_ack and not organization.autonomous_messaging_enabled:
                 reason = "ORGANIZATION_AUTONOMY_DISABLED"
-            elif not account.autonomous_messaging_enabled:
+            elif not handoff_ack and not account.autonomous_messaging_enabled:
                 reason = "ACCOUNT_AUTONOMY_DISABLED"
-            elif autonomy.disposition != "auto_send":
+            elif not handoff_ack and (autonomy is None or autonomy.disposition != "auto_send"):
                 reason = "AUTONOMY_POLICY_NOT_ALLOWED"
-            elif conversation.version != response.generated_for_version:
+            elif not handoff_ack and conversation.version != response.generated_for_version:
                 reason = "AI_RESPONSE_STALE"
             elif source.deleted_at is not None:
                 reason = "AI_SOURCE_MESSAGE_UNAVAILABLE"
             elif source.current_revision != response.source_message_revision:
                 reason = "AI_SOURCE_REVISION_CHANGED"
-            elif not await self._published_sources_current(
+            elif not handoff_ack and not await self._published_sources_current(
                 response.organization_id, account.id, autonomy.evidence_references, now
             ):
                 reason = "AI_PUBLISHED_SOURCE_CHANGED"
@@ -1874,7 +1904,11 @@ class SqlAlchemyConversationUnitOfWork:
             AuditEventRecord(
                 organization_id=response.organization_id,
                 actor_user_id=None,
-                event_type="AI_AUTONOMOUS_MESSAGE_SENT",
+                event_type=(
+                    "CONVERSATION_HANDOFF_ACK_SENT"
+                    if response.intent_category == "HANDOFF_ACK"
+                    else "AI_AUTONOMOUS_MESSAGE_SENT"
+                ),
                 outcome="SUCCESS",
                 target_type="pending_ai_response",
                 target_id=response.id,

@@ -97,14 +97,11 @@ THANK_YOU_REPLY = "خواهش می‌کنم، خوشحال می‌شم کمک ک
 INFORMATION_UNAVAILABLE = (
     "حتماً، پیامتون رو دیدم. بفرمایید دقیقاً چه موردی مدنظرتونه تا بهتر راهنمایی‌تون کنم."
 )
-POLICY_QUESTION_HANDOFF = (
-    "حتماً، با کمال میل پیگیری می‌کنم. برای اینکه پاسخ دقیق و به‌روز بدم، سؤال‌تون "
-    "درباره قوانین درج تبلیغات رو بررسی می‌کنیم و نتیجه رو همین‌جا بهتون اطلاع می‌دیم."
-)
-QUESTION_HANDOFF = (
-    "حتماً، با کمال میل پیگیری می‌کنم. برای اینکه پاسخ دقیق و به‌روز بدم، این مورد رو "
-    "بررسی می‌کنیم و نتیجه رو همین‌جا بهتون اطلاع می‌دیم."
-)
+# These compatibility fallbacks are deliberately non-commercial. Missing
+# catalog/policy facts use ``unknown_fact_handoff_decision`` instead, where a
+# precise clarification or durable handoff is selected by the application.
+POLICY_QUESTION_HANDOFF = CLARIFY_QUESTION
+QUESTION_HANDOFF = CLARIFY_QUESTION
 CONVERSATIONAL_REPLIES = (
     GREETING_REPLY,
     WELLBEING_REPLY,
@@ -207,9 +204,7 @@ def _normalize_customer_turn(message: str) -> str:
     """Normalize Arabic variants and Persian joiners before intent matching."""
 
     return " ".join(
-        re.sub(
-            r"[^\w\s]", " ", message.replace("ي", "ی").replace("ك", "ک").replace("‌", "")
-        )
+        re.sub(r"[^\w\s]", " ", message.replace("ي", "ی").replace("ك", "ک").replace("‌", ""))
         .lower()
         .split()
     )
@@ -259,9 +254,8 @@ def classify_customer_turn(message: str) -> CustomerTurnKind:
         return CustomerTurnKind.CONVERSATIONAL
     if any(marker in normalized for marker in waiting_reply_markers):
         return CustomerTurnKind.CONVERSATIONAL
-    if (
-        ("خوب" in words and not words.isdisjoint(wellbeing_context_words) and len(words) <= 8)
-        or (not words.isdisjoint(wellbeing_words) and len(words) <= 4)
+    if ("خوب" in words and not words.isdisjoint(wellbeing_context_words) and len(words) <= 8) or (
+        not words.isdisjoint(wellbeing_words) and len(words) <= 4
     ):
         return CustomerTurnKind.CONVERSATIONAL
     if (
@@ -269,10 +263,7 @@ def classify_customer_turn(message: str) -> CustomerTurnKind:
         or "یک سوال" in normalized
         or "یه سؤال" in normalized
         or "یک سؤال" in normalized
-        or (
-            {"سوال", "سؤال"}.intersection(words)
-            and ("میتونم" in words or "می تونم" in normalized)
-        )
+        or ({"سوال", "سؤال"}.intersection(words) and ("میتونم" in words or "می تونم" in normalized))
     ):
         return CustomerTurnKind.CONVERSATIONAL
     if any(marker in normalized for marker in campaign_markers):
@@ -426,7 +417,9 @@ def campaign_time_clarification_decision(
     normalized = _normalize_customer_turn(message)
     if "فردا" not in normalized.split() or _contains_publication_time(normalized):
         return None
-    channel = _customer_named_channel((text for direction, text in recent_messages if direction == "INBOUND"))
+    channel = _customer_named_channel(
+        (text for direction, text in recent_messages if direction == "INBOUND")
+    )
     if channel is None:
         return None
     return ConversationalDecision(
@@ -468,18 +461,28 @@ def _contains_publication_time(normalized: str) -> bool:
 
 
 def unknown_fact_handoff_decision(message: str) -> ConversationalDecision:
-    """Friendly review-only reply for a question with no authoritative answer."""
+    """Return a safe, autonomous clarification when no live fact is available.
 
-    kind = classify_customer_turn(message)
-    text = POLICY_QUESTION_HANDOFF if kind is CustomerTurnKind.POLICY_OR_FAQ else QUESTION_HANDOFF
+    A missing catalog or policy fact must never make a customer wait silently.  This
+    deliberately asks for one next detail rather than promising that a human will
+    investigate or making a commercial claim.
+    """
+
+    normalized = _normalize_customer_turn(message)
+    if any(marker in normalized for marker in ("کانال", "تبلیغ", "رپورتاژ", "آگهی", "جایگاه")):
+        text = "حتماً. برای راهنمایی دقیق‌تر، لطفاً روز و ساعت مدنظرتون برای انتشار را بفرمایید."
+        missing = ["publication_time"]
+    else:
+        text = "حتماً. برای اینکه دقیق‌تر راهنمایی‌تون کنم، لطفاً بفرمایید کدام کانال و چه زمانی مدنظرتونه."
+        missing = ["channel_and_publication_time"]
     return ConversationalDecision(
-        intent=DecisionIntent.HUMAN_REVIEW,
+        intent=DecisionIntent.CLARIFICATION,
         confidence=1.0,
         extracted_requirements={},
-        missing_fields=[],
-        next_action=NextAction.HAND_OFF_TO_HUMAN,
+        missing_fields=missing,
+        next_action=NextAction.ANSWER,
         requested_tool=None,
-        requires_human=True,
-        risk_level=RiskLevel.HIGH,
+        requires_human=False,
+        risk_level=RiskLevel.LOW,
         customer_message=text,
     )

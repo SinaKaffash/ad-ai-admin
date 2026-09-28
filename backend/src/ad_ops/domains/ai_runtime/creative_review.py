@@ -21,6 +21,7 @@ class CreativeReviewOutcome(StrEnum):
     DECLINED = "declined"
     RECEIVED = "received"
     PROHIBITED = "prohibited"
+    PENDING_MANUAL_REVIEW = "pending_manual_review"
 
 
 CREATIVE_REQUEST_TEXT = (
@@ -71,6 +72,17 @@ _PROHIBITED_PATTERNS = (
         r"\b(?:casino|gambling|bet(?:ting)?|sportsbook).{0,28}(?:site|bonus|win|register|signup)\b",
         re.I,
     ),
+    re.compile(
+        r"(?:پورن|پورنو|محتوای[\s‌]?جنسی|سکس|سکسی).{0,28}(?:سایت|کانال|فیلم|ویدیو|اشتراک|ثبت[\s‌]?نام|خرید|فروش)",
+    ),
+    re.compile(
+        r"(?:سایت|کانال|فیلم|ویدیو|اشتراک|ثبت[\s‌]?نام|خرید|فروش).{0,28}(?:پورن|پورنو|محتوای[\s‌]?جنسی|سکس|سکسی)",
+    ),
+    re.compile(
+        r"\b(?:porn|porno|xxx|adult|explicit).{0,28}(?:site|video|content|channel|subscription|signup|buy)\b",
+        re.I,
+    ),
+    re.compile(r"\b(?:porn|porno|xxx|adult|explicit).{0,28}(?:سایت|ویدیو|کانال|اشتراک)"),
 )
 
 
@@ -83,6 +95,10 @@ def is_media_content(content_type: str) -> bool:
 def is_no_creative_reply(text: str) -> bool:
     normalized = _normalize(text)
     return any(pattern.search(normalized) for pattern in _NO_CREATIVE_PATTERNS)
+
+
+def is_captionless_media(content_type: str, text: str) -> bool:
+    return is_media_content(content_type) and not text.strip()
 
 
 def contains_prohibited_creative_content(text: str) -> bool:
@@ -100,6 +116,8 @@ def review_creative_turn(
 ) -> CreativeReviewOutcome | None:
     """Return an outcome only when this turn belongs to the creative flow."""
 
+    if is_captionless_media(content_type, text):
+        return CreativeReviewOutcome.PENDING_MANUAL_REVIEW
     if is_first_customer_turn and not is_media_content(content_type):
         # The first text-only message can itself be a complete Telegram ad post.
         if contains_prohibited_creative_content(text):
@@ -135,6 +153,12 @@ def creative_review_decision(outcome: CreativeReviewOutcome) -> ConversationalDe
             "موارد ممنوع را نشان نمی‌دهد. بررسی تکمیلی جداگانه انجام می‌شود."
         )
         missing = ["campaign_requirements"]
+    elif outcome is CreativeReviewOutcome.PENDING_MANUAL_REVIEW:
+        message = (
+            "بنر شما کپشن ندارد و برای بررسی دستی ثبت شد. پس از اعلام نتیجه، "
+            "به سؤال قبلی‌تان پاسخ می‌دهیم."
+        )
+        missing = ["manual_advertisement_creative_review"]
     else:
         message = "اشکالی ندارد؛ بفرمایید درباره چه موردی راهنمایی می‌خواهید."
         # A no-banner response is expressly optional and must not force a creative.

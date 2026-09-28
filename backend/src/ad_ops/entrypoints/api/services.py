@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 
+from ad_ops.domains.ai_runtime.persistence import CreativeGateReviewService
 from ad_ops.domains.catalog.importer import CatalogImportService
 from ad_ops.domains.catalog.packages import PackageService
 from ad_ops.domains.catalog.persistence import SqlAlchemyCatalogUnitOfWorkFactory
@@ -44,6 +45,7 @@ class ApiServices:
     inventory: InventoryService
     replies: ReplyService
     inbox: InboxService
+    creative_gate_reviews: CreativeGateReviewService
     commercial: CommercialService
     publishing: PublishingService
     workspace: WorkspaceService | None = None
@@ -107,6 +109,7 @@ def build_api_services(settings: Settings, resources: DependencyResources) -> Ap
             EnvironmentSecretResolver(),
         ),
         inbox=InboxService(SqlAlchemyConversationUnitOfWorkFactory(resources.session_factory)),
+        creative_gate_reviews=CreativeGateReviewService(resources.session_factory),
         commercial=CommercialService(
             SqlAlchemyCommercialUnitOfWorkFactory(resources.session_factory),
             receipt_storage,

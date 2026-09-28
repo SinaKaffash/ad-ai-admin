@@ -6,7 +6,14 @@ from uuid import UUID
 from ad_ops.domains.audit.entities import AuditEvent
 from ad_ops.domains.identity.entities import Principal
 from ad_ops.domains.identity.permissions import Permission
-from ad_ops.domains.inventory.entities import BlockView, HoldView, ReservationView, SlotView
+from ad_ops.domains.inventory.entities import (
+    BlockView,
+    HoldView,
+    IntervalAvailabilityView,
+    ReservationView,
+    SlotCalendarView,
+    SlotView,
+)
 from ad_ops.domains.inventory.ports import InventoryUnitOfWork, InventoryUnitOfWorkFactory
 from ad_ops.domains.inventory.rules import validate_interval
 from ad_ops.shared.errors import ApplicationError, permission_denied
@@ -54,6 +61,56 @@ class InventoryService:
             return await uow.availability(
                 principal.organization_id, channel_id, starts_at, ends_at, self._clock()
             )
+
+    async def list_slots(
+        self,
+        principal: Principal,
+        channel_id: UUID,
+        starts_at: datetime,
+        ends_at: datetime,
+        correlation_id: str,
+    ) -> tuple[SlotCalendarView, ...]:
+        validate_interval(starts_at, ends_at)
+        async with self._uow_factory() as uow:
+            await self._require(uow, principal, Permission.INVENTORY_READ, channel_id)
+            result = await uow.list_slots(
+                principal.organization_id, channel_id, starts_at, ends_at, self._clock()
+            )
+            await self._audit(
+                uow, principal, "INVENTORY_SLOTS_VIEWED", "channel", channel_id, correlation_id
+            )
+            await uow.commit()
+            return result
+
+    async def interval_status(
+        self,
+        principal: Principal,
+        channel_id: UUID,
+        starts_at: datetime,
+        ends_at: datetime,
+        correlation_id: str,
+    ) -> IntervalAvailabilityView:
+        slots = await self.list_slots(
+            principal, channel_id, starts_at, ends_at, correlation_id
+        )
+        covering = tuple(
+            slot for slot in slots
+            if slot.starts_at <= starts_at and slot.ends_at >= ends_at
+        )
+        if not slots:
+            status = "UNREGISTERED"
+        elif any(slot.available for slot in covering):
+            status = "AVAILABLE"
+        elif covering:
+            slot = covering[0]
+            status = (
+                slot.claim_type.value
+                if slot.claim_type is not None
+                else "RETIRED" if slot.state.value == "RETIRED" else "UNAVAILABLE"
+            )
+        else:
+            status = "PARTIAL"
+        return IntervalAvailabilityView(channel_id, starts_at, ends_at, status, slots)
 
     async def hold(
         self,
@@ -135,6 +192,19 @@ class InventoryService:
             )
             await self._audit(
                 uow, principal, "INVENTORY_SLOT_BLOCKED", "block", result.id, correlation_id
+            )
+            await uow.commit()
+            return result
+
+    async def release_block(
+        self, principal: Principal, block_id: UUID, correlation_id: str
+    ) -> BlockView:
+        async with self._uow_factory() as uow:
+            channel_id = await uow.channel_for_block(principal.organization_id, block_id)
+            await self._require(uow, principal, Permission.INVENTORY_MANAGE, channel_id)
+            result = await uow.release_block(principal.organization_id, block_id, self._clock())
+            await self._audit(
+                uow, principal, "INVENTORY_SLOT_BLOCK_RELEASED", "block", result.id, correlation_id
             )
             await uow.commit()
             return result

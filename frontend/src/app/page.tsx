@@ -33,6 +33,9 @@ type AiDraft = {
   model: string | null;
   response_category: string | null;
   safe_error_code: string | null;
+  intent_category: string;
+  policy_reason_codes: string[];
+  evidence_references: Record<string, string>[];
 };
 
 const modes: Mode[] = ["AI_ACTIVE", "AI_DRAFT_ONLY", "HUMAN_ACTIVE", "PAUSED", "CLOSED"];
@@ -165,6 +168,26 @@ export default function Inbox() {
     }
   }
 
+  async function resolveCreativeReview(approved: boolean) {
+    if (!selected) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const response = await fetch(`/backend/v1/conversations/${selected}/creative-review`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() ?? "" },
+        body: JSON.stringify({ approved }),
+      });
+      if (!response.ok) throw new Error(await apiErrorMessage(response, "Creative review could not be saved."));
+      await openConversation(selected);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Creative review could not be saved.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
   if (checkingSession) return <main className="centered-page"><div className="state-panel" role="status">Checking your session…</div></main>;
   if (sessionError) return <main className="centered-page"><div className="state-panel error" role="alert"><h1>Control Desk is unavailable</h1><p>{sessionError}</p><button onClick={checkSession}>Try again</button></div></main>;
   if (!principal) return <main className="centered-page"><div className="state-panel" role="status">Opening sign in…</div></main>;
@@ -216,7 +239,7 @@ export default function Inbox() {
         {view === "empty" && <div className="state-panel success"><h3>You’re signed in</h3><p>There are no conversations in this organization yet. New Telegram conversations will appear here after their first inbound message.</p><span className="connection-status">Inbox connected</span></div>}
         {view === "ready" && <div className="inbox-grid">
           <ul className="conversation-list" aria-label="Organization conversations">{items.map((conversation) => <li key={conversation.id}><button className={selected === conversation.id ? "conversation active" : "conversation"} onClick={() => openConversation(conversation.id)}><span><strong>{conversation.customer?.display_name ?? "Telegram customer"}</strong>{conversation.unread && <i aria-label="Unread" />}</span><small>{conversation.mode.replaceAll("_", " ")}</small><p>{conversation.last_message_preview ?? "No message preview"}</p></button></li>)}</ul>
-          <section className="thread" aria-label="Conversation detail">{!active ? <div className="thread-empty">Select a conversation</div> : <><header><div><h3>{active.customer?.display_name ?? "Telegram customer"}</h3><p>Version {active.version} · {active.assignment?.display_name ?? "Unassigned"}</p></div></header><div className="mode-controls" aria-label="Conversation mode">{modes.map((mode) => <button key={mode} disabled={saving || active.mode === mode} onClick={() => setMode(active, mode)}>{mode.replaceAll("_", " ")}</button>)}</div>{active.mode === "HUMAN_ACTIVE" && <div className="state-panel error" role="alert"><h4>AI replies are paused for this conversation</h4><p>This conversation is under human control, so inbound Telegram messages are saved but no LLM request or automatic reply is created. Use AI ACTIVE to release it when it is safe to resume automation.</p></div>}<ol className="messages">{messages.map((message) => <li key={message.id} className={message.direction.toLowerCase()}><small>{message.direction} · revision {message.revision}</small><p>{message.deleted_at ? "Message deleted" : message.text ?? "Unsupported message"}</p></li>)}</ol>{aiDrafts.length > 0 && <section className="ai-drafts"><h4>AI response log</h4>{aiDrafts.map((draft) => <article key={draft.id}><small>{draft.state.replaceAll("_", " ")} · {draft.response_category?.replaceAll("_", " ") ?? "unknown"} · {draft.provider === "application" ? "Database answer (no LLM)" : draft.provider && draft.model ? `LLM: ${draft.provider} / ${draft.model}` : "LLM trace unavailable"}{draft.safe_error_code ? ` · ${draft.safe_error_code}` : ""}</small><p>{draft.text}</p>{["DRAFT_ONLY", "HUMAN_REVIEW", "FAILED"].includes(draft.state) && <button disabled={saving} onClick={() => setReplyText(draft.text)}>Use draft</button>}</article>)}</section>}<form className="reply-composer" onSubmit={(event) => { event.preventDefault(); void sendReply(replyText); }}><textarea aria-label="Reply" value={replyText} onChange={(event) => setReplyText(event.target.value)} placeholder="Write or edit a reply" maxLength={4096} /><button type="submit" disabled={saving || active.mode === "CLOSED" || !replyText.trim()}>Send to Telegram</button></form></>}</section>
+          <section className="thread" aria-label="Conversation detail">{!active ? <div className="thread-empty">Select a conversation</div> : <><header><div><h3>{active.customer?.display_name ?? "Telegram customer"}</h3><p>Version {active.version} · {active.assignment?.display_name ?? "Unassigned"}</p></div></header><div className="mode-controls" aria-label="Conversation mode">{modes.map((mode) => <button key={mode} disabled={saving || active.mode === mode} onClick={() => setMode(active, mode)}>{mode.replaceAll("_", " ")}</button>)}</div>{messages.some((message) => message.direction === "INBOUND" && message.text === null && !message.deleted_at) && <div className="state-panel"><h4>Captionless banner review</h4><p>Review the creative manually before the held customer question is answered.</p><button disabled={saving} onClick={() => resolveCreativeReview(true)}>Approve creative</button><button disabled={saving} onClick={() => resolveCreativeReview(false)}>Reject creative</button></div>}{active.mode === "HUMAN_ACTIVE" && <div className="state-panel error" role="alert"><h4>AI replies are paused for this conversation</h4><p>This conversation is under human control, so inbound Telegram messages are saved but no LLM request or automatic reply is created. Use AI ACTIVE to release it when it is safe to resume automation.</p></div>}<ol className="messages">{messages.map((message) => <li key={message.id} className={message.direction.toLowerCase()}><small>{message.direction} · revision {message.revision}</small><p>{message.deleted_at ? "Message deleted" : message.text ?? "Unsupported message"}</p></li>)}</ol>{aiDrafts.length > 0 && <section className="ai-drafts"><h4>AI response log</h4>{aiDrafts.map((draft) => <article key={draft.id}><small>{draft.state.replaceAll("_", " ")} · {draft.response_category?.replaceAll("_", " ") ?? "unknown"} · {draft.provider === "application" ? "Database answer (no LLM)" : draft.provider && draft.model ? `LLM: ${draft.provider} / ${draft.model}` : "LLM trace unavailable"}{draft.safe_error_code ? ` · ${draft.safe_error_code}` : ""}</small><p>{draft.text}</p>{["DRAFT_ONLY", "HUMAN_REVIEW", "FAILED"].includes(draft.state) && <button disabled={saving} onClick={() => setReplyText(draft.text)}>Use draft</button>}</article>)}</section>}<form className="reply-composer" onSubmit={(event) => { event.preventDefault(); void sendReply(replyText); }}><textarea aria-label="Reply" value={replyText} onChange={(event) => setReplyText(event.target.value)} placeholder="Write or edit a reply" maxLength={4096} /><button type="submit" disabled={saving || active.mode === "CLOSED" || !replyText.trim()}>Send to Telegram</button></form></>}</section>
         </div>}
       </section>}
     </main>

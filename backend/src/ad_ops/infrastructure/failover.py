@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Sequence
 
 from ad_ops.domains.ai_runtime.provider import (
@@ -47,6 +48,7 @@ class FailoverProvider:
         last_error: Exception | None = None
         total_attempts = len(self._attempts)
         for attempt_number, (provider, identity) in enumerate(self._attempts, start=1):
+            started = time.perf_counter()
             try:
                 logger.info(
                     "AI model attempt started",
@@ -101,6 +103,8 @@ class FailoverProvider:
                             "attempt_count": total_attempts,
                             "mechanism": _failure_mechanism(identity.provider),
                             "error_type": type(exc).__name__,
+                            "elapsed_ms": round((time.perf_counter() - started) * 1000),
+                            "http_status": _http_status(exc),
                         }
                     },
                 )
@@ -149,3 +153,11 @@ def _selection_mechanism(provider: str, attempt_number: int) -> str:
 
 def _failure_mechanism(provider: str) -> str:
     return "local_qwen_fallback_failed" if provider == "ollama" else "api_model_failover"
+
+
+def _http_status(exc: Exception) -> int | None:
+    """Return only a safe status code; provider bodies can contain customer data."""
+
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    return status_code if isinstance(status_code, int) else None

@@ -84,15 +84,17 @@ class LeadOrchestrator:
                 token_budget=192,
             )
         # A question without a matching database fact is never answered as a fact.
-        # The customer model may phrase an acknowledgement, but it is reviewed by a human.
+        # Generation supplies an application-owned clarification, so it must not
+        # consume a model call or strand the customer in a review queue.
         return OrchestrationPlan(
-            route=LeadRoute.MODEL_REQUIRED,
+            route=LeadRoute.DETERMINISTIC,
             action=LeadAction.WRITE_REPLY,
             turn_kind=kind,
-            requires_human=True,
+            requires_human=False,
             reason="authoritative_answer_missing",
             token_budget=192,
         )
+
 
     async def refine_ambiguous(
         self,
@@ -131,10 +133,34 @@ class LeadOrchestrator:
             )
             decision = LeadRoutingDecision.model_validate_json(completion.output_json)
         except Exception:
-            # Routing failures must never turn an unknown question into an answer.
+            # Routing failures use the deterministic clarification path.
             return plan.model_copy(
-                update={"requires_human": True, "reason": "lead_model_unavailable"}
+                update={"requires_human": False, "reason": "lead_model_unavailable"}
             )
         return plan.model_copy(
             update={"requires_human": decision.requires_human, "reason": decision.reason}
         )
+
+
+def human_handoff_reason(message: str) -> str | None:
+    """Match explicit requests and disputes without escalating ordinary policy questions."""
+    normalized = " ".join(message.replace("ي", "ی").replace("ك", "ک").lower().split())
+    human_markers = ("اپراتور", "کارشناس", "با انسان", "با آدم", "مسئول فروش")
+    dispute_markers = ("شکایت", "اعتراض", "اختلاف", "کلاهبرداری")
+    sensitive_markers = ("پرداخت", "پول", "واریز", "رسید", "حقوقی", "قانونی", "امنیت")
+    legal_security_markers = (
+        "مشکل امنیتی",
+        "نقض امنیت",
+        "افشای اطلاعات",
+        "مسئله حقوقی",
+        "شکایت حقوقی",
+    )
+    if any(word in normalized for word in human_markers):
+        return "CUSTOMER_REQUESTED_HUMAN"
+    if any(word in normalized for word in dispute_markers) and any(
+        word in normalized for word in sensitive_markers
+    ):
+        return "CUSTOMER_DISPUTE"
+    if any(word in normalized for word in legal_security_markers):
+        return "CUSTOMER_DISPUTE"
+    return None

@@ -24,7 +24,9 @@ from ad_ops.domains.ai_runtime.knowledge import (
     catalog_package_unavailable_fact,
     catalog_plan_summaries_fact,
     catalog_plan_summary_fact,
+    catalog_recommendations_fact,
     catalog_tariff_fact,
+    catalog_terms_clarification_fact,
     channel_profile_fields,
     resolve_channel_match,
     resolve_last_channel_match,
@@ -32,6 +34,33 @@ from ad_ops.domains.ai_runtime.knowledge import (
 )
 from ad_ops.domains.catalog.importer import parse_catalog_workbook
 from ad_ops.domains.catalog.persistence import ChannelRecord, PackageRecord
+
+
+def test_general_guidance_recommends_ranked_channels_with_recorded_members() -> None:
+    channels = tuple(
+        ChannelRecord(id=uuid4(), name=name, subscribers=members)
+        for name, members in (
+            ("اخبار مشهد", 2_000_000),
+            ("خبر فوری", 1_500_000),
+            ("اقتصاد امروز", 900_000),
+        )
+    )
+
+    fact = catalog_recommendations_fact(channels)
+    decision, evidence = bind_published_answer(FAIL_CLOSED_DECISION, (fact,))
+
+    assert "اعضای ثبت‌شده" in fact.text
+    assert "اخبار مشهد" in decision.customer_message
+    assert not decision.requires_human
+    assert evidence[0].kind.value == "approved_faq"
+
+
+def test_missing_terms_give_a_short_continuing_question() -> None:
+    fact = catalog_terms_clarification_fact()
+    decision, _ = bind_published_answer(FAIL_CLOSED_DECISION, (fact,))
+
+    assert "موضوع تبلیغ" in decision.customer_message
+    assert not decision.requires_human
 
 
 def test_generic_tariff_guidance_is_deterministic_when_model_cannot_select_a_fact() -> None:
