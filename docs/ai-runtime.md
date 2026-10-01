@@ -13,11 +13,24 @@ human-review drafts.
 Configure `AD_OPS_AI_ROUTING_MODEL` and `AD_OPS_AI_CUSTOMER_MODEL` for Ollama, or the matching
 role-specific `*_OPENROUTER_MODELS` priority lists for OpenRouter, independently to control cost.
 
-For a configurable OpenAI-compatible primary, set `AD_OPS_AI_PROVIDER=openai_compatible`,
-`AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL` to the full `/v1/chat/completions` URL (IP address or
-domain), the required `AD_OPS_AI_PRIMARY_MODEL` using that server's exact model ID, and an `env:`
-key reference. Restart the worker after changing these values. Each request attempts that
-endpoint first, then the configured OpenRouter model list, then local Ollama.
+For the first OpenAI-compatible provider, set `AD_OPS_AI_PROVIDER=openai_compatible`,
+`AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL`, `AD_OPS_AI_PRIMARY_MODEL`, and its `env:` key
+reference. The default endpoint is `http://192.168.40.43:4000/v1/chat/completions` and its
+model is `openai/gpt-5-nano`; change `AD_OPS_AI_PRIMARY_MODEL` to select another model offered
+by that server. `AD_OPS_AI_PRIMARY_SEND_TEMPERATURE=false` omits the temperature parameter for
+GPT-5-compatible gateways that reject it while reasoning is active. The default
+`AD_OPS_AI_PRIMARY_RESPONSE_FORMAT=json_object` avoids the gateway's incompatible strict-schema
+mode while the application continues to validate returned JSON with Pydantic.
+`AD_OPS_AI_PRIMARY_MAX_OUTPUT_TOKENS=8192` is the default for GPT-5 reasoning gateways: their
+hidden reasoning tokens count against the completion budget, and the 2,048-token limit can end
+with `finish_reason=length` before any JSON is emitted. Set
+`AD_OPS_AI_PRIMARY_MALFORMED_RESPONSE_RETRIES=1` (the default) to retry an empty, prose-only, or
+Markdown-wrapped structured completion once before moving to a fallback; this request has no
+external side effect. Set
+`AD_OPS_AI_SECONDARY_MODEL` (and optionally its endpoint/key reference) to select the model for
+`http://127.0.0.1:8002/v1/chat/completions`, which is the second attempt by default. Restart the worker
+after changing these values. Each request attempts the primary endpoint, secondary endpoint,
+configured OpenRouter model list, then local Ollama.
 
 The AI runtime accepts an allowlisted `DecisionContext` and returns a strict
 `ConversationalDecision`. It has no sender dependency and never executes a requested tool. Every
@@ -25,6 +38,28 @@ successful output is therefore only a Persian draft for staff review. A later wo
 check the recorded conversation version before using a draft.
 
 ## Advertising conversation pattern
+
+### Deterministic discovery state
+
+Every conversation has a tenant-scoped `conversation_sales_states` record. It begins at
+`social_opening` with no business intent. Explicit Persian or English advertising enquiries move it
+to `DISCOVERY` before any model call, retain the known campaign requirements, and receive an
+application-owned Persian request for the business field and approximate timing. The state is
+transactional, revision-idempotent, exposed read-only in conversation detail, and supplied to the
+writer as workflow context; greetings never reset a discovered enquiry.
+
+### Durable conversation memory
+
+The same tenant-scoped record now retains a structured `state` projection rather than relying on
+the transcript as memory. It contains customer profile facts (normalized category, the stated
+business description, and products), campaign requirements, customer commercial questions, and
+the current intent/stage. A deterministic parser captures clear fields and a separate,
+low-temperature schema-constrained extractor captures semantic facts such as a digital-products
+business with phones and laptops. Its output is advisory: it cannot set prices, availability,
+payment/approval outcomes, reservations, or publication state. Extraction failure falls back to
+deterministic facts. The projection is rebuilt from all current inbound revisions after an edit or
+deletion, so superseded facts are retracted, and is included as a bounded workflow-state section
+before catalog lookup and reply writing.
 
 The customer-facing rules in
 [`telegram-advertising-conversation-pattern.md`](telegram-advertising-conversation-pattern.md)

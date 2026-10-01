@@ -48,6 +48,12 @@ async def _run_safely(name: str, operation: Callable[[], Awaitable[object]]) -> 
                 fields["resolution"] = "Run Alembic migrations before restarting the worker."
         if isinstance(exc, ApplicationError):
             fields["error_code"] = exc.code
+        if isinstance(exc, TypeError):
+            # Type errors are application-programming failures and their standard
+            # messages contain no customer payload. Keep this actionable in the
+            # JSON formatter, which intentionally omits full tracebacks.
+            fields["error_code"] = "WORKER_TYPE_ERROR"
+            fields["error_message"] = str(exc)[:160]
         if isinstance(exc, ValueError):
             # Preserve actionable validation shape without logging the rejected
             # payload, which can contain customer or receipt information.

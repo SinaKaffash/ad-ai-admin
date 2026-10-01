@@ -53,6 +53,7 @@ from ad_ops.domains.conversations.entities import (
     OutboundContext,
     PreparedReply,
     RawEventMetadata,
+    SalesStateView,
     TransitionResult,
 )
 from ad_ops.domains.conversations.service import (
@@ -667,6 +668,21 @@ class SqlAlchemyConversationUnitOfWork:
             )
             self.session.add(row)
             await self.session.flush()
+            # Keep the conversational state durable from the first event.  The
+            # import remains local because ai_runtime persistence already owns
+            # response records that reference this conversation module.
+            from ad_ops.domains.ai_runtime.persistence import ConversationSalesStateRecord
+            from ad_ops.domains.ai_runtime.sales_state import initial_sales_state_values
+
+            self.session.add(
+                ConversationSalesStateRecord(
+                    organization_id=account.organization_id,
+                    conversation_id=row.id,
+                    created_at=now,
+                    updated_at=now,
+                    **initial_sales_state_values(),
+                )
+            )
         row.last_event_at = now
         row.updated_at = now
         return row
@@ -1187,7 +1203,14 @@ class SqlAlchemyConversationUnitOfWork:
         # identifiers when an authorized user opens a conversation.
         from ad_ops.domains.ai_runtime.persistence import (
             AutonomyDecisionRecord,
+            ConversationSalesStateRecord,
             DecisionTraceRecord,
+        )
+        sales_state = await self.session.scalar(
+            select(ConversationSalesStateRecord).where(
+                ConversationSalesStateRecord.organization_id == organization_id,
+                ConversationSalesStateRecord.conversation_id == conversation.id,
+            )
         )
 
         ai_drafts = (
@@ -1253,6 +1276,17 @@ class SqlAlchemyConversationUnitOfWork:
                     reason_codes,
                     evidence_references,
                 ) in ai_drafts
+            ),
+            SalesStateView(
+                phase=sales_state.phase if sales_state else "social_opening",
+                customer_has_business_intent=(
+                    sales_state.customer_has_business_intent if sales_state else False
+                ),
+                sales_stage=sales_state.sales_stage if sales_state else "SOCIAL_OPENING",
+                intent=sales_state.intent if sales_state else None,
+                requirements=(sales_state.requirements if sales_state else {}),
+                state=(sales_state.state if sales_state else {}),
+                version=sales_state.version if sales_state else 1,
             ),
             page_rows[-1].id if len(rows) > limit else None,
         )
@@ -1532,13 +1566,13 @@ class SqlAlchemyConversationUnitOfWork:
     async def _requeue_cancelled_inbound_after_ai_reactivation(
         self, conversation: ConversationRecord, now: datetime
     ) -> bool:
-        """Rebuild one cancelled automatic turn if no later reply has handled it.
+        """Rebuild the latest unhandled inbound turn on an explicit AI release.
 
         Mode changes invalidate response text by design.  This recovery path
-        only applies when an operator explicitly returns the thread to
-        AI_ACTIVE, and only for a response that was cancelled by that mode
-        change.  A later outbound message means a person has already handled
-        the customer turn, so it must not be reintroduced to the AI queue.
+        also covers messages received while the thread was human-controlled:
+        those messages were persisted but deliberately were not queued. A later
+        outbound message means a person has handled the customer turn, so it
+        must not be reintroduced to the AI queue.
         """
 
         response = await self.session.scalar(
@@ -1552,19 +1586,30 @@ class SqlAlchemyConversationUnitOfWork:
             .with_for_update()
             .limit(1)
         )
-        if response is None:
-            return False
-        message = await self.session.scalar(
-            select(MessageRecord)
-            .where(
-                MessageRecord.id == response.source_message_id,
-                MessageRecord.conversation_id == conversation.id,
-                MessageRecord.direction == "INBOUND",
-                MessageRecord.deleted_at.is_(None),
-                MessageRecord.current_revision == response.source_message_revision,
+        if response is not None:
+            message = await self.session.scalar(
+                select(MessageRecord)
+                .where(
+                    MessageRecord.id == response.source_message_id,
+                    MessageRecord.conversation_id == conversation.id,
+                    MessageRecord.direction == "INBOUND",
+                    MessageRecord.deleted_at.is_(None),
+                    MessageRecord.current_revision == response.source_message_revision,
+                )
+                .with_for_update()
             )
-            .with_for_update()
-        )
+        else:
+            message = await self.session.scalar(
+                select(MessageRecord)
+                .where(
+                    MessageRecord.conversation_id == conversation.id,
+                    MessageRecord.direction == "INBOUND",
+                    MessageRecord.deleted_at.is_(None),
+                )
+                .order_by(MessageRecord.created_at.desc(), MessageRecord.id.desc())
+                .with_for_update()
+                .limit(1)
+            )
         if message is None:
             return False
         handled_by_human = await self.session.scalar(

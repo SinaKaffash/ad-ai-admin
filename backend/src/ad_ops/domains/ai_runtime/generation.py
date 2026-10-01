@@ -1,9 +1,11 @@
 """Application orchestration for turning inbound batches into policy-reviewed AI drafts."""
 
 import logging
-from dataclasses import dataclass
-from typing import Protocol
+from dataclasses import dataclass, replace
+from typing import Protocol, cast
 from uuid import UUID
+
+from pydantic import JsonValue
 
 from ad_ops.domains.ai_runtime.autonomy import AutonomousMessagingService, AutonomyCandidate
 from ad_ops.domains.ai_runtime.context import (
@@ -38,6 +40,11 @@ from ad_ops.domains.ai_runtime.orchestration import (
 )
 from ad_ops.domains.ai_runtime.ports import PromptRegistry
 from ad_ops.domains.ai_runtime.provider import AIProvider, ProviderConfig
+from ad_ops.domains.ai_runtime.sales_state import (
+    SemanticStateExtractor,
+    StateExtractionPatch,
+    discovery_decision,
+)
 from ad_ops.infrastructure.logging import CORRELATION_ID
 
 logger = logging.getLogger(__name__)
@@ -104,12 +111,18 @@ class DraftInput:
     # A second unresolved factual turn is handed to a person instead of
     # asking the customer to repeat themselves indefinitely.
     prior_fact_clarification_sent: bool = False
+    sales_state: dict[str, object] | None = None
+    customer_state_history: tuple[str, ...] = ()
+    deterministic_discovery: bool = False
 
 
 class DraftInputRepository(Protocol):
     async def awaiting(self, limit: int) -> tuple[PendingDraft, ...]: ...
     async def load(self, item: PendingDraft) -> DraftInput | None: ...
     async def handoff(self, draft: DraftInput, reason: str) -> bool: ...
+    async def persist_state_extraction(
+        self, draft: DraftInput, patch: StateExtractionPatch | None
+    ) -> dict[str, object]: ...
 
     async def record_creative_gate(
         self, draft: DraftInput, outcome: CreativeReviewOutcome, *, source_is_question: bool
@@ -127,6 +140,7 @@ class DraftGenerationService:
         routing_provider: AIProvider | None = None,
         routing_prompts: PromptRegistry | None = None,
         routing_config: ProviderConfig | None = None,
+        state_extractor: SemanticStateExtractor | None = None,
     ) -> None:
         self._repository = repository
         self._decisions = decisions
@@ -136,6 +150,7 @@ class DraftGenerationService:
         self._routing_provider = routing_provider
         self._routing_prompts = routing_prompts
         self._routing_config = routing_config
+        self._state_extractor = state_extractor
 
     async def generate_awaiting(self, *, limit: int = 50) -> tuple[UUID, ...]:
         generated: list[UUID] = []
@@ -143,6 +158,10 @@ class DraftGenerationService:
             draft_input = await self._repository.load(pending)
             if draft_input is None:
                 continue
+            if self._state_extractor is not None:
+                patch = await self._state_extractor.extract(draft_input.customer_state_history)
+                state = await self._repository.persist_state_extraction(draft_input, patch)
+                draft_input = replace(draft_input, sales_state=state)
             CORRELATION_ID.set(str(draft_input.conversation_id))
             handoff_reason = human_handoff_reason(draft_input.customer_message)
             if handoff_reason is not None:
@@ -184,7 +203,16 @@ class DraftGenerationService:
                 in {CreativeReviewOutcome.DECLINED, CreativeReviewOutcome.RECEIVED}
                 else draft_input.customer_message
             )
-            if self._knowledge is not None and draft_input.account_id is not None:
+            # A "no banner" reply may defer to an earlier substantive customer
+            # question; route based on that effective question, not the short
+            # acknowledgement that carried it.
+            turn_kind = classify_customer_turn(effective_question)
+            is_conversational = turn_kind is CustomerTurnKind.CONVERSATIONAL
+            if (
+                not is_conversational
+                and self._knowledge is not None
+                and draft_input.account_id is not None
+            ):
                 # A tariff request often follows the customer's earlier naming of a
                 # channel ("قیمتش را بفرمایید").  Catalog matching must use the
                 # customer-owned conversational context, never assistant text, so
@@ -198,10 +226,22 @@ class DraftGenerationService:
                     )
                 if not catalog_query:
                     catalog_query = effective_question
+                requirements = (draft_input.sales_state or {}).get("requirements", {})
+                needs_recommendations = (
+                    isinstance(requirements, dict)
+                    and bool(requirements.get("advertising"))
+                    and bool(requirements.get("business_type"))
+                    and not requirements.get("channel")
+                )
+                knowledge_question = (
+                    effective_question + "\nپیشنهاد بهترین کانال پربازدید تعرفه قیمت"
+                    if needs_recommendations
+                    else effective_question
+                )
                 facts = await self._knowledge.retrieve(
                     draft_input.organization_id,
                     draft_input.account_id,
-                    effective_question,
+                    knowledge_question,
                     channel_context=catalog_query,
                     conversation_id=draft_input.conversation_id,
                 )
@@ -221,7 +261,11 @@ class DraftGenerationService:
                 and plan.action is LeadAction.WRITE_REPLY
                 and plan.reason in {"authoritative_answer_missing", "lead_model_unavailable"}
             )
-            if missing_fact_fallback and draft_input.prior_fact_clarification_sent:
+            if (
+                not is_conversational
+                and missing_fact_fallback
+                and draft_input.prior_fact_clarification_sent
+            ):
                 handoff = getattr(self._repository, "handoff", None)
                 if handoff is not None and await handoff(
                     draft_input, "AUTHORITATIVE_FACT_UNRESOLVED_AFTER_CLARIFICATION"
@@ -266,6 +310,9 @@ class DraftGenerationService:
                     WorkflowFact(name="lead_requires_human", value=plan.requires_human),
                     WorkflowFact(name="lead_reason", value=plan.reason),
                     WorkflowFact(name="creative_gate_state", value=draft_input.creative_gate_state),
+                    WorkflowFact(
+                        name="sales_state", value=cast(JsonValue, draft_input.sales_state or {})
+                    ),
                 ),
                 live_tool_facts=(),
                 approved_knowledge=tuple(f.passage() for f in facts_for_context),
@@ -292,16 +339,13 @@ class DraftGenerationService:
             campaign_time_guidance = campaign_time_clarification_decision(
                 effective_question, draft_input.recent_messages
             )
-            if creative_outcome is not None and creative_outcome not in {
-                CreativeReviewOutcome.DECLINED,
-                CreativeReviewOutcome.RECEIVED,
-            }:
+            if draft_input.deterministic_discovery:
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,
                     conversation_id=draft_input.conversation_id,
                     conversation_version=draft_input.conversation_version,
                     context=context,
-                    application_decision=creative_review_decision(creative_outcome),
+                    application_decision=discovery_decision(draft_input.sales_state or {}),
                     response_category=ResponseCategory.APPLICATION_GUIDANCE,
                     orchestration_plan=plan.model_dump(mode="json"),
                     allow_safe_fallback=False,
@@ -317,6 +361,34 @@ class DraftGenerationService:
                     conversation_version=draft_input.conversation_version,
                     context=context,
                     application_decision=campaign_time_guidance,
+                    response_category=ResponseCategory.APPLICATION_GUIDANCE,
+                    orchestration_plan=plan.model_dump(mode="json"),
+                    allow_safe_fallback=False,
+                )
+            elif is_conversational and not draft_input.is_first_customer_turn:
+                # Greetings, wellbeing, thanks and invitations to ask a question
+                # are not commercial or factual requests. Render locally so an
+                # LLM cannot redirect them into campaign discovery.
+                outcome = await self._decisions.decide(
+                    organization_id=draft_input.organization_id,
+                    conversation_id=draft_input.conversation_id,
+                    conversation_version=draft_input.conversation_version,
+                    context=context,
+                    application_decision=safe_fallback_decision(draft_input.customer_message),
+                    response_category=ResponseCategory.APPLICATION_GUIDANCE,
+                    orchestration_plan=plan.model_dump(mode="json"),
+                    allow_safe_fallback=False,
+                )
+            elif creative_outcome is not None and creative_outcome not in {
+                CreativeReviewOutcome.DECLINED,
+                CreativeReviewOutcome.RECEIVED,
+            }:
+                outcome = await self._decisions.decide(
+                    organization_id=draft_input.organization_id,
+                    conversation_id=draft_input.conversation_id,
+                    conversation_version=draft_input.conversation_version,
+                    context=context,
+                    application_decision=creative_review_decision(creative_outcome),
                     response_category=ResponseCategory.APPLICATION_GUIDANCE,
                     orchestration_plan=plan.model_dump(mode="json"),
                     allow_safe_fallback=False,

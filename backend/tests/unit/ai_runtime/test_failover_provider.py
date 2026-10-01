@@ -98,6 +98,54 @@ async def test_failover_attempts_every_openrouter_model_before_local_qwen() -> N
 
 
 @pytest.mark.asyncio
+async def test_failover_tries_secondary_api_before_openrouter_and_local_qwen() -> None:
+    primary = DeterministicFakeProvider({}, failure=TimeoutError())
+    secondary = DeterministicFakeProvider({}, failure=TimeoutError())
+    openrouter = DeterministicFakeProvider({}, failure=TimeoutError())
+    local_qwen = DeterministicFakeProvider({"[]": '{"answer":"ok"}'})
+    provider = FailoverProvider(
+        (
+            (
+                primary,
+                ProviderConfig(
+                    provider="openai_compatible",
+                    model="openai/gpt-5-nano",
+                    config_version="primary-v1",
+                ),
+            ),
+            (
+                secondary,
+                ProviderConfig(
+                    provider="openai_compatible_secondary",
+                    model="local/model",
+                    config_version="secondary-v1",
+                ),
+            ),
+            (
+                openrouter,
+                ProviderConfig(
+                    provider="openrouter", model="router/model", config_version="openrouter-v1"
+                ),
+            ),
+            (
+                local_qwen,
+                ProviderConfig(provider="ollama", model="qwen3.5:9b", config_version="ollama-v1"),
+            ),
+        ),
+    )
+
+    completion = await provider.complete(_request())
+
+    assert [len(item.requests) for item in (primary, secondary, openrouter, local_qwen)] == [
+        1,
+        1,
+        1,
+        1,
+    ]
+    assert completion.provider == "ollama"
+
+
+@pytest.mark.asyncio
 async def test_failover_logs_the_selected_model_and_mechanism(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

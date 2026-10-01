@@ -170,11 +170,23 @@ class AiDraftView:
 
 
 @dataclass(frozen=True, slots=True)
+class SalesStateView:
+    phase: str
+    customer_has_business_intent: bool
+    sales_stage: str
+    intent: str | None
+    requirements: dict[str, object]
+    state: dict[str, object]
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationDetail:
     summary: ConversationSummary
     messages: tuple[MessageView, ...]
     notes: tuple[NoteView, ...]
     ai_drafts: tuple[AiDraftView, ...]
+    sales_state: SalesStateView
     next_cursor: UUID | None
 
 

@@ -120,6 +120,8 @@ def test_campaign_follow_up_does_not_repeat_time_question_when_time_is_given() -
         "شما خوب هستین؟",
         "جواب نمیدید؟",
         "شما خوب هستین؟\nجواب نمیدید؟",
+        "سلام وقتتون بخیر باشه\nخوبی شما؟",
+        "سلام دوست عزیز وقتت بخیر باشه\nخوبین؟",
     ],
 )
 def test_wellbeing_greetings_are_low_risk_conversation(message: str) -> None:

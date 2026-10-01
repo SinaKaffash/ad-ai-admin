@@ -254,8 +254,11 @@ def classify_customer_turn(message: str) -> CustomerTurnKind:
         return CustomerTurnKind.CONVERSATIONAL
     if any(marker in normalized for marker in waiting_reply_markers):
         return CustomerTurnKind.CONVERSATIONAL
-    if ("خوب" in words and not words.isdisjoint(wellbeing_context_words) and len(words) <= 8) or (
-        not words.isdisjoint(wellbeing_words) and len(words) <= 4
+    # A greeting is commonly sent as two Telegram lines (greeting followed by
+    # «خوبی شما؟»). Its length must not turn an ordinary wellbeing question
+    # into an unresolved factual question.
+    if ("خوب" in words and not words.isdisjoint(wellbeing_context_words)) or not words.isdisjoint(
+        wellbeing_words
     ):
         return CustomerTurnKind.CONVERSATIONAL
     if (
@@ -360,10 +363,9 @@ def safe_fallback_decision(message: str) -> ConversationalDecision:
         "پاسخ نمی‌دید",
         "کسی نیست",
     )
-    asks_wellbeing = (
-        not words.isdisjoint(wellbeing_words)
-        or ("خوب" in words and not words.isdisjoint(wellbeing_context_words))
-    ) and len(words) <= 8
+    asks_wellbeing = not words.isdisjoint(wellbeing_words) or (
+        "خوب" in words and not words.isdisjoint(wellbeing_context_words)
+    )
     waiting_for_reply = any(marker in normalized for marker in waiting_reply_markers)
     asks_to_ask = any(
         phrase in normalized

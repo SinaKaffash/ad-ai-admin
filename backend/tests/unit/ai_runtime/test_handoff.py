@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 
+from ad_ops.domains.ai_runtime.decision import FAIL_CLOSED_DECISION
 from ad_ops.domains.ai_runtime.generation import (
     DraftGenerationService,
     DraftInput,
@@ -58,3 +59,46 @@ async def test_second_unresolved_factual_turn_creates_a_durable_handoff() -> Non
         draft, "AUTHORITATIVE_FACT_UNRESOLVED_AFTER_CLARIFICATION"
     )
     decisions.decide.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wellbeing_turn_never_hands_off_after_a_fact_clarification() -> None:
+    response_id = uuid4()
+    organization_id = uuid4()
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=2,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=(("INBOUND", "سلام وقتتون بخیر باشه\nخوبی شما؟"),),
+        customer_message="سلام وقتتون بخیر باشه\nخوبی شما؟",
+        prior_fact_clarification_sent=True,
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+        handoff=AsyncMock(return_value=True),
+    )
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=FAIL_CLOSED_DECISION,
+                provider="test",
+                model="test",
+                mechanism="test",
+            )
+        )
+    )
+
+    result = await DraftGenerationService(
+        repository, decisions, SimpleNamespace(review=AsyncMock()), knowledge=SimpleNamespace()
+    ).generate_awaiting()
+
+    assert result == (response_id,)
+    repository.handoff.assert_not_awaited()
+    decision = decisions.decide.await_args.kwargs["application_decision"]
+    assert "احوال‌پرسی" in decision.customer_message

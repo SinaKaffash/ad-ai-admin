@@ -33,6 +33,7 @@ class FailoverProvider:
         *,
         openrouter_attempt_timeout_seconds: float = 30.0,
         primary_attempt_timeout_seconds: float = 30.0,
+        secondary_attempt_timeout_seconds: float = 30.0,
     ) -> None:
         if not attempts:
             raise ValueError("at least one AI provider attempt is required")
@@ -40,9 +41,12 @@ class FailoverProvider:
             raise ValueError("OpenRouter attempt timeout must be positive")
         if primary_attempt_timeout_seconds <= 0:
             raise ValueError("primary AI attempt timeout must be positive")
+        if secondary_attempt_timeout_seconds <= 0:
+            raise ValueError("secondary AI attempt timeout must be positive")
         self._attempts = tuple(attempts)
         self._openrouter_attempt_timeout_seconds = openrouter_attempt_timeout_seconds
         self._primary_attempt_timeout_seconds = primary_attempt_timeout_seconds
+        self._secondary_attempt_timeout_seconds = secondary_attempt_timeout_seconds
 
     async def complete(self, request: ProviderRequest) -> ProviderCompletion:
         last_error: Exception | None = None
@@ -118,6 +122,8 @@ class FailoverProvider:
             if provider_name == "openrouter"
             else self._primary_attempt_timeout_seconds
             if provider_name == "openai_compatible"
+            else self._secondary_attempt_timeout_seconds
+            if provider_name == "openai_compatible_secondary"
             else None
         )
         if timeout is not None:
@@ -146,6 +152,8 @@ def _selection_mechanism(provider: str, attempt_number: int) -> str:
         return "local_qwen_fallback"
     if attempt_number == 1:
         return "primary_api"
+    if provider == "openai_compatible_secondary":
+        return "secondary_api_fallback"
     if provider == "openrouter":
         return "openrouter_fallback"
     return "api_model_failover"

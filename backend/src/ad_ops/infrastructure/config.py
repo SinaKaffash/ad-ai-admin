@@ -88,17 +88,39 @@ class Settings(BaseSettings):
     ai_routing_max_output_tokens: int = Field(default=192, ge=64, le=1024)
     ai_customer_max_output_tokens: int = Field(default=640, ge=128, le=2048)
     ai_api_key_secret_ref: str = "env:OPENROUTER_API_KEY"
-    # Primary OpenAI-compatible endpoint. This is the complete chat-completions
+    # First OpenAI-compatible endpoint. This is the complete chat-completions
     # URL so an operator can point it at either an IP address or a domain.
-    ai_primary_chat_completions_url: str = "http://127.0.0.1:8002/v1/chat/completions"
+    # The model is deliberately independent from every later fallback.
+    ai_primary_chat_completions_url: str = "http://192.168.40.43:4000/v1/chat/completions"
     # An OpenAI-compatible server still needs an explicit model ID in every
-    # request.  Do not default this to a vendor-specific value: many local
-    # servers accept an unknown ID and silently choose a model, which leaves
-    # audit records and provider requests inconsistent with the operator's
-    # intent.
-    ai_primary_model: str | None = None
+    # request. Operators can override this default with the server's exact
+    # advertised ID, keeping audit records aligned with provider requests.
+    ai_primary_model: str | None = "openai/gpt-5-nano"
     ai_primary_api_key_secret_ref: str = "env:PRIMARY_LLM_API_KEY"
     ai_primary_attempt_timeout_seconds: float = Field(default=45.0, gt=0, le=120)
+    # GPT-5-compatible gateways can reject explicit temperature while reasoning
+    # is active. Match the OpenAI-compatible default request shape unless an
+    # operator explicitly enables this parameter for another server.
+    ai_primary_send_temperature: bool = False
+    ai_primary_response_format: Literal["json_schema", "json_object", "none"] = "json_object"
+    # GPT-5 reasoning gateways count hidden reasoning against this budget.  A
+    # 2,048-token cap can therefore end with ``finish_reason=length`` and no
+    # JSON content for our moderately large decision schema.
+    ai_primary_max_output_tokens: int = Field(default=8192, ge=128, le=8192)
+    # A malformed completion is safe to retry because chat completion generation
+    # has no external side effects. Keep this bounded before failover begins.
+    ai_primary_malformed_response_retries: int = Field(default=1, ge=0, le=2)
+    # A separate local/OpenAI-compatible fallback, attempted only after the
+    # primary endpoint rejects, times out, or returns invalid structured output.
+    ai_secondary_chat_completions_url: str = "http://127.0.0.1:8002/v1/chat/completions"
+    # Use the same model ID by default so the required local second attempt is
+    # active out of the box. Operators can select a model advertised by their
+    # local server independently.
+    ai_secondary_model: str | None = "openai/gpt-5-nano"
+    # When omitted, the secondary endpoint reuses the primary credential. This
+    # preserves existing deployments while allowing separate credentials.
+    ai_secondary_api_key_secret_ref: str | None = None
+    ai_secondary_attempt_timeout_seconds: float = Field(default=45.0, gt=0, le=120)
     ai_trust_env: bool = False
     ollama_base_url: str = "http://127.0.0.1:11434"
     # Free-tier OpenRouter models may queue before generating. Keep each attempt bounded while
@@ -173,7 +195,12 @@ class Settings(BaseSettings):
             raise ValueError("telegram_http_proxy_url must be an absolute HTTP(S) proxy URL")
         return raw.rstrip("/")
 
-    @field_validator("ollama_base_url", "public_api_base_url", "ai_primary_chat_completions_url")
+    @field_validator(
+        "ollama_base_url",
+        "public_api_base_url",
+        "ai_primary_chat_completions_url",
+        "ai_secondary_chat_completions_url",
+    )
     @classmethod
     def validate_ollama_base_url(cls, value: str) -> str:
         parsed = urlparse(value)
@@ -189,7 +216,7 @@ class Settings(BaseSettings):
             raise ValueError("AI model must be between 1 and 160 characters")
         return normalized
 
-    @field_validator("ai_primary_model", mode="before")
+    @field_validator("ai_primary_model", "ai_secondary_model", mode="before")
     @classmethod
     def validate_primary_ai_model(cls, value: object) -> str | None:
         if value is None or (isinstance(value, str) and not value.strip()):
@@ -263,11 +290,14 @@ class Settings(BaseSettings):
     @field_validator(
         "ai_api_key_secret_ref",
         "ai_primary_api_key_secret_ref",
+        "ai_secondary_api_key_secret_ref",
         "telegram_polling_token_secret_ref",
         "telegram_polling_webhook_secret_ref",
     )
     @classmethod
-    def validate_ai_secret_reference(cls, value: str) -> str:
+    def validate_ai_secret_reference(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         name = value.removeprefix("env:")
         if not value.startswith("env:") or not name or not name.replace("_", "A").isalnum():
             raise ValueError("ai_api_key_secret_ref must use env:VARIABLE_NAME")
@@ -291,6 +321,8 @@ class Settings(BaseSettings):
             raise ValueError("OpenRouter attempt timeout cannot exceed AI HTTP timeout")
         if self.ai_primary_attempt_timeout_seconds > self.ai_http_timeout_seconds:
             raise ValueError("primary AI attempt timeout cannot exceed AI HTTP timeout")
+        if self.ai_secondary_attempt_timeout_seconds > self.ai_http_timeout_seconds:
+            raise ValueError("secondary AI attempt timeout cannot exceed AI HTTP timeout")
         if self.environment != "production":
             return self
         if self.object_storage_backend != "s3":

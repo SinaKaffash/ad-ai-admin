@@ -19,6 +19,7 @@ from ad_ops.domains.ai_runtime.persistence import (
 )
 from ad_ops.domains.ai_runtime.policy import IntentDelayPolicy
 from ad_ops.domains.ai_runtime.provider import ProviderConfig
+from ad_ops.domains.ai_runtime.sales_state import SemanticStateExtractor
 from ad_ops.domains.ai_runtime.service import ResponseEngine
 from ad_ops.domains.conversations.persistence import SqlAlchemyConversationUnitOfWorkFactory
 from ad_ops.domains.publishing.persistence import SqlAlchemyPublishingUnitOfWorkFactory
@@ -189,6 +190,16 @@ async def _with_engine(operation: str, response_id: str | None = None):  # type:
                     ),
                     config_version=f"{settings.ai_provider}-routing-v1",
                     max_output_tokens=settings.ai_routing_max_output_tokens,
+                ),
+                state_extractor=SemanticStateExtractor(
+                    customer_provider,
+                    ProviderConfig(
+                        provider=settings.ai_provider,
+                        model=customer_model,
+                        config_version=f"{settings.ai_provider}-state-extraction-v1",
+                        temperature=0.0,
+                        max_output_tokens=384,
+                    ),
                 ),
             )
             return await generator.generate_awaiting()

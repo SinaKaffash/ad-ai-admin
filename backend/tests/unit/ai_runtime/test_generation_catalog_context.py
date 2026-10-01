@@ -152,12 +152,11 @@ async def test_greeting_does_not_retrigger_a_tariff_from_prior_customer_context(
     service = DraftGenerationService(repository, decisions, autonomy, knowledge=knowledge)
 
     assert await service.generate_awaiting() == (response_id,)
-    assert knowledge.retrieve.await_args.args[2] == greeting
-    assert "تعرفه تبلیغ" in knowledge.retrieve.await_args.kwargs["channel_context"]
+    knowledge.retrieve.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_wellbeing_greeting_uses_customer_model_not_human_review_fallback() -> None:
+async def test_wellbeing_greeting_is_rendered_without_model_or_catalog_lookup() -> None:
     response_id = uuid4()
     organization_id = uuid4()
     greeting = "شما خوب هستین؟\nجواب نمیدید؟"
@@ -194,13 +193,11 @@ async def test_wellbeing_greeting_uses_customer_model_not_human_review_fallback(
 
     assert await service.generate_awaiting() == (response_id,)
     kwargs = decisions.decide.await_args.kwargs
-    assert "application_decision" not in kwargs
-    assert kwargs["allow_safe_fallback"] is True
+    assert kwargs["application_decision"] is not None
+    assert kwargs["allow_safe_fallback"] is False
     assert kwargs["context"].workflow_state[2].value is False
-    safe_fallback = autonomy.review.await_args.kwargs["safe_fallback"]
-    assert safe_fallback is not None
-    assert safe_fallback.requires_human is False
-    assert "پیام‌تون رو دیدم" in safe_fallback.customer_message
+    assert "پیام‌تون رو دیدم" in kwargs["application_decision"].customer_message
+    knowledge.retrieve.assert_not_awaited()
 
 
 @pytest.mark.asyncio

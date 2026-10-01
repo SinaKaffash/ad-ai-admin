@@ -35,6 +35,14 @@ from ad_ops.domains.ai_runtime.creative_review import CreativeReviewOutcome
 from ad_ops.domains.ai_runtime.drafting import DecisionTrace
 from ad_ops.domains.ai_runtime.generation import DraftInput, PendingDraft
 from ad_ops.domains.ai_runtime.prompts import PromptVersion
+from ad_ops.domains.ai_runtime.sales_state import (
+    EMPTY_REQUIREMENTS,
+    StateExtractionPatch,
+    deterministic_conversation_state,
+    extract_sales_update,
+    initial_sales_state_values,
+    merge_semantic_state,
+)
 from ad_ops.domains.ai_runtime.tools import ToolExecutionContext
 from ad_ops.domains.ai_runtime.workflow import (
     ResumeClaim,
@@ -130,6 +138,36 @@ class CreativeGateRecord(Base):
     reviewed_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     reviewer_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ConversationSalesStateRecord(Base):
+    __tablename__ = "conversation_sales_states"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "organization_id", name="uq_conversation_sales_state"),
+        ForeignKeyConstraint(
+            ["conversation_id", "organization_id"],
+            ["messaging_conversations.id", "messaging_conversations.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("phase IN ('social_opening', 'discovery')", name="ck_sales_state_phase"),
+        CheckConstraint(
+            "sales_stage IN ('SOCIAL_OPENING', 'DISCOVERY')", name="ck_sales_state_stage"
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    phase: Mapped[str] = mapped_column(String(32), nullable=False, default="social_opening")
+    customer_has_business_intent: Mapped[bool] = mapped_column(nullable=False, default=False)
+    sales_stage: Mapped[str] = mapped_column(String(32), nullable=False, default="SOCIAL_OPENING")
+    intent: Mapped[str | None] = mapped_column(String(64))
+    requirements: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    state: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    last_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    last_message_revision: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
@@ -546,7 +584,7 @@ class SqlAlchemyDraftInputRepository:
             return True
 
     async def load(self, item: PendingDraft) -> DraftInput | None:
-        async with self._sessions() as session:
+        async with self._sessions() as session, session.begin():
             joined = (
                 await session.execute(
                     select(PendingAiResponseRecord, ConversationRecord, MessagingAccountRecord)
@@ -633,6 +671,71 @@ class SqlAlchemyDraftInputRepository:
                 batch_parts = tuple(row.text for row in batch_rows if row.text)
             if batch_parts:
                 source_text = "\n".join(batch_parts)
+            sales_state = await session.scalar(
+                select(ConversationSalesStateRecord)
+                .where(
+                    ConversationSalesStateRecord.organization_id == item.organization_id,
+                    ConversationSalesStateRecord.conversation_id == conversation.id,
+                )
+                .with_for_update()
+            )
+            now = datetime.now(UTC)
+            if sales_state is None:
+                sales_state = ConversationSalesStateRecord(
+                    organization_id=item.organization_id,
+                    conversation_id=conversation.id,
+                    created_at=now,
+                    updated_at=now,
+                    **initial_sales_state_values(),
+                )
+                session.add(sales_state)
+            was_social_opening = sales_state.phase == "social_opening"
+            update = extract_sales_update(source_text)
+            is_new_message_revision = (
+                sales_state.last_message_id != source_message.id
+                or sales_state.last_message_revision != source_message.current_revision
+            )
+            merged: dict[str, object] = dict(EMPTY_REQUIREMENTS)
+            merged.update(sales_state.requirements or {})
+            merged.update(
+                {key: value for key, value in update.requirements.items() if value is not None}
+            )
+            requirements_changed = merged != (sales_state.requirements or {})
+            if is_new_message_revision or requirements_changed:
+                if update.is_campaign_enquiry:
+                    merged["advertising"] = True
+                    sales_state.phase = "discovery"
+                    sales_state.sales_stage = "DISCOVERY"
+                    sales_state.intent = "CAMPAIGN_ENQUIRY"
+                    sales_state.customer_has_business_intent = True
+                sales_state.requirements = merged
+                if is_new_message_revision:
+                    sales_state.last_message_id = source_message.id
+                    sales_state.last_message_revision = source_message.current_revision
+                sales_state.version += 1
+                sales_state.updated_at = now
+                if update.is_campaign_enquiry and was_social_opening:
+                    session.add(
+                        AuditEventRecord(
+                            organization_id=item.organization_id,
+                            actor_user_id=None,
+                            event_type="CONVERSATION_SALES_DISCOVERY_STARTED",
+                            outcome="SUCCESS",
+                            target_type="conversation",
+                            target_id=conversation.id,
+                            details={"source_message_id": str(source_message.id)},
+                            occurred_at=now,
+                        )
+                    )
+            state_payload: dict[str, object] = {
+                "phase": sales_state.phase,
+                "customer_has_business_intent": sales_state.customer_has_business_intent,
+                "sales_stage": sales_state.sales_stage,
+                "intent": sales_state.intent,
+                "requirements": sales_state.requirements,
+                "state": sales_state.state,
+                "version": sales_state.version,
+            }
             gate = None
             if conversation.customer_id is not None:
                 gate = await session.scalar(
@@ -753,7 +856,80 @@ class SqlAlchemyDraftInputRepository:
                 ),
                 customer_channel_history=customer_channel_history,
                 prior_fact_clarification_sent=prior_fact_clarification_sent,
+                sales_state=state_payload,
+                customer_state_history=customer_channel_history,
+                deterministic_discovery=(update.is_campaign_enquiry and was_social_opening),
             )
+
+    async def persist_state_extraction(
+        self, draft: DraftInput, patch: StateExtractionPatch | None
+    ) -> dict[str, object]:
+        """Rebuild state from current revisions, then apply a validated semantic patch.
+
+        The database lock makes duplicate workers converge on one projection. A
+        failed semantic call is represented by ``None`` and therefore preserves
+        deterministic extraction rather than blocking a reply.
+        """
+        async with self._sessions() as session, session.begin():
+            row = await session.scalar(
+                select(ConversationSalesStateRecord)
+                .where(
+                    ConversationSalesStateRecord.organization_id == draft.organization_id,
+                    ConversationSalesStateRecord.conversation_id == draft.conversation_id,
+                )
+                .with_for_update()
+            )
+            if row is None:
+                return draft.sales_state or {}
+            texts = tuple(
+                item
+                for item in (
+                    await session.scalars(
+                        select(MessageRevisionRecord.text)
+                        .join(
+                            MessageRecord,
+                            (MessageRevisionRecord.message_id == MessageRecord.id)
+                            & (
+                                MessageRevisionRecord.revision_number
+                                == MessageRecord.current_revision
+                            ),
+                        )
+                        .where(
+                            MessageRecord.organization_id == draft.organization_id,
+                            MessageRecord.conversation_id == draft.conversation_id,
+                            MessageRecord.direction == "INBOUND",
+                            MessageRecord.deleted_at.is_(None),
+                            MessageRevisionRecord.text.is_not(None),
+                        )
+                        .order_by(MessageRecord.external_message_id)
+                    )
+                )
+                if item
+            )
+            state = merge_semantic_state(deterministic_conversation_state(texts), patch)
+            campaign = state["campaign"]
+            conversation = state["conversation"]
+            assert isinstance(campaign, dict) and isinstance(conversation, dict)
+            if row.state != state:
+                row.state = state
+                row.requirements = campaign
+                row.phase = "discovery" if campaign.get("advertising") else "social_opening"
+                row.customer_has_business_intent = bool(campaign.get("advertising"))
+                row.sales_stage = "DISCOVERY" if campaign.get("advertising") else "SOCIAL_OPENING"
+                row.intent = conversation.get("current_intent") if isinstance(
+                    conversation.get("current_intent"), str
+                ) else None
+                row.version += 1
+                row.updated_at = datetime.now(UTC)
+            return {
+                "phase": row.phase,
+                "customer_has_business_intent": row.customer_has_business_intent,
+                "sales_stage": row.sales_stage,
+                "intent": row.intent,
+                "requirements": row.requirements,
+                "state": row.state,
+                "version": row.version,
+            }
 
     async def record_creative_gate(
         self, draft: DraftInput, outcome: CreativeReviewOutcome, *, source_is_question: bool

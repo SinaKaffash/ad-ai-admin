@@ -239,10 +239,14 @@ AD_OPS_OBJECT_STORAGE_BACKEND=local
 AD_OPS_LOCAL_STORAGE_PATH=.local/storage
 AD_OPS_PUBLIC_API_BASE_URL=http://127.0.0.1:8000
 AD_OPS_AI_PROVIDER=openai_compatible
-AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL=http://127.0.0.1:8002/v1/chat/completions
-# Required for OpenAI-compatible endpoints: use the exact model ID that server exposes.
-AD_OPS_AI_PRIMARY_MODEL=your-server-model-id
-AD_OPS_AI_PRIMARY_API_KEY_SECRET_REF=env:PRIMARY_LLM_API_KEY
+AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL=http://192.168.40.43:4000/v1/chat/completions
+# Change this to another model offered by the first endpoint when needed.
+AD_OPS_AI_PRIMARY_MODEL=openai/gpt-5-nano
+AD_OPS_AI_PRIMARY_API_KEY_SECRET_REF=env:INTERNAL_LLM_API_KEY
+AD_OPS_AI_SECONDARY_CHAT_COMPLETIONS_URL=http://127.0.0.1:8002/v1/chat/completions
+# Change this to the exact model ID offered by the local endpoint when needed.
+AD_OPS_AI_SECONDARY_MODEL=your-local-server-model-id
+AD_OPS_AI_SECONDARY_API_KEY_SECRET_REF=env:PRIMARY_LLM_API_KEY
 AD_OPS_AI_OPENROUTER_MODELS=nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-31b-it:free
 AD_OPS_AI_FALLBACK_MODEL=qwen3.5:9b
 # Optional: separate ordered OpenRouter lists for the ambiguity router and customer writer.
@@ -324,16 +328,20 @@ describes that account-side flow.
 ```
 
 Set `AD_OPS_TASK_BACKEND=local`, `AD_OPS_OBJECT_STORAGE_BACKEND=local`, and
-`AD_OPS_AI_PROVIDER=openai_compatible` in `.env`. Set `PRIMARY_LLM_API_KEY` locally and point
-`AD_OPS_AI_PRIMARY_CHAT_COMPLETIONS_URL` at the complete OpenAI-compatible endpoint (an IP or
-domain); set `AD_OPS_AI_PRIMARY_MODEL` to any model that endpoint serves. Then set
+`AD_OPS_AI_PROVIDER=openai_compatible` in `.env`. The default first attempt is
+`http://192.168.40.43:4000/v1/chat/completions` using `openai/gpt-5-nano`; set
+`INTERNAL_LLM_API_KEY` locally and change `AD_OPS_AI_PRIMARY_MODEL` to another model served by
+that endpoint when required. The second attempt is
+`http://127.0.0.1:8002/v1/chat/completions`, using its independently configurable
+`AD_OPS_AI_SECONDARY_MODEL`. The first endpoint retries one malformed structured response before
+failover; configure that bound with `AD_OPS_AI_PRIMARY_MALFORMED_RESPONSE_RETRIES`. Then set
 `OPENROUTER_API_KEY` locally and edit the
 comma-separated `AD_OPS_AI_OPENROUTER_MODELS` ordered list: any valid OpenRouter model ID can
 be added, removed, or reordered, and its first entry is always tried first. Each API model is
 tried once; timeouts, provider restrictions, invalid responses, and schema/safety rejections
 advance to the next entry. Restart the local worker after changing the list. Install the
-`AD_OPS_AI_FALLBACK_MODEL` (default `qwen3.5:9b`) in Ollama. It is used only after every
-primary endpoint and every OpenRouter model have failed. The startup script starts `ollama serve` when port 11434 is not already listening,
+`AD_OPS_AI_FALLBACK_MODEL` (default `qwen3.5:9b`) in Ollama. It is used only after both
+OpenAI-compatible endpoints and every OpenRouter model have failed. The startup script starts `ollama serve` when port 11434 is not already listening,
 as well as the native worker, API, and dashboard.
 
 To use different OpenRouter priorities for the small ambiguity router and the customer-facing

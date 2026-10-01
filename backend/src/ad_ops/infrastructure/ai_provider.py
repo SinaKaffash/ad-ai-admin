@@ -42,6 +42,10 @@ def build_ai_provider(
                             endpoint=settings.ai_primary_chat_completions_url,
                             timeout_seconds=settings.ai_http_timeout_seconds,
                             trust_env=settings.ai_trust_env,
+                            include_temperature=settings.ai_primary_send_temperature,
+                            response_format_mode=settings.ai_primary_response_format,
+                            max_output_tokens=settings.ai_primary_max_output_tokens,
+                            malformed_response_retries=settings.ai_primary_malformed_response_retries,
                         ),
                         _config("openai_compatible", settings.ai_primary_model or ""),
                     )
@@ -53,6 +57,36 @@ def build_ai_provider(
                     "fields": {"provider": "openai_compatible", "reason": "PRIMARY_MODEL_MISSING"}
                 },
             )
+        if settings.ai_provider == "openai_compatible" and settings.ai_secondary_model:
+            secondary_secret_ref = (
+                settings.ai_secondary_api_key_secret_ref or settings.ai_primary_api_key_secret_ref
+            )
+            try:
+                secret = EnvironmentSecretResolver().resolve(secondary_secret_ref)
+            except ApplicationError as exc:
+                if exc.code != "SECRET_UNAVAILABLE":
+                    raise
+                logger.warning(
+                    "Secondary AI credential unavailable; continuing with configured fallbacks",
+                    extra={
+                        "fields": {
+                            "error_code": exc.code,
+                            "provider": "openai_compatible_secondary",
+                        }
+                    },
+                )
+            else:
+                attempts.append(
+                    (
+                        OpenAICompatibleProvider(
+                            secret,
+                            endpoint=settings.ai_secondary_chat_completions_url,
+                            timeout_seconds=settings.ai_http_timeout_seconds,
+                            trust_env=settings.ai_trust_env,
+                        ),
+                        _config("openai_compatible_secondary", settings.ai_secondary_model),
+                    )
+                )
         try:
             secret = EnvironmentSecretResolver().resolve(settings.ai_api_key_secret_ref)
         except ApplicationError as exc:
@@ -86,6 +120,7 @@ def build_ai_provider(
             attempts,
             openrouter_attempt_timeout_seconds=settings.ai_openrouter_attempt_timeout_seconds,
             primary_attempt_timeout_seconds=settings.ai_primary_attempt_timeout_seconds,
+            secondary_attempt_timeout_seconds=settings.ai_secondary_attempt_timeout_seconds,
         )
     raise ValueError("AI provider is disabled")
 

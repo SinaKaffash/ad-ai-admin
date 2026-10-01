@@ -223,10 +223,25 @@ class PublishedKnowledgeReader:
                 and not wants_plan
                 and any(marker in query for marker in ("شرایط", "چطور تبلیغ", "چجوری تبلیغ", "راهنمایی", "پیشنهاد", "کانال خوب", "کانال پربازدید"))
             )
-            if general_guidance:
+            recommendation_tariffs = (
+                not named_channel_ids
+                and not package_request
+                and wants_plan
+                and any(
+                    marker in query
+                    for marker in ("پیشنهاد", "بهترین", "پربازدید", "بیشترین عضو", "شرایط")
+                )
+            )
+            recommended_channels: tuple[ChannelRecord, ...] = ()
+            if general_guidance or recommendation_tariffs:
                 ranked = sorted(
                     (channel for channel in channels if channel.subscribers is not None),
-                    key=lambda channel: (-channel.subscribers, channel.name, str(channel.id)),
+                    key=lambda channel: (
+                        -(channel.average_views or 0),
+                        -(channel.subscribers or 0),
+                        channel.name,
+                        str(channel.id),
+                    ),
                 )
                 recommended = []
                 for channel in ranked:
@@ -234,8 +249,9 @@ class PublishedKnowledgeReader:
                         recommended.append(channel)
                     if len(recommended) == 3:
                         break
-                if recommended:
-                    scored.append((35, catalog_recommendations_fact(tuple(recommended))))
+                recommended_channels = tuple(recommended)
+            if general_guidance and recommended_channels:
+                scored.append((35, catalog_recommendations_fact(recommended_channels)))
             if requested_profile_fields and named_channel_ids:
                 matched_channels = tuple(
                     channel for channel in channels if channel.id in named_channel_ids
@@ -357,6 +373,24 @@ class PublishedKnowledgeReader:
             ):
                 scored.append((11, catalog_terms_clarification_fact()))
             if wants_plan:
+                if recommendation_tariffs and recommended_channels:
+                    channel_summaries = []
+                    for channel in recommended_channels:
+                        plan_lines = []
+                        for plan in await uow.current(organization_id, channel.id, now):
+                            amount = plan.data.price_minor_units
+                            price = (
+                                f"{amount // 10:,} تومان"
+                                if plan.data.currency == "IRR" and amount % 10 == 0
+                                else f"{amount:,} {plan.data.currency}"
+                            )
+                            plan_lines.append(
+                                (f"• {plan.data.name}: {price}", f"plan:{plan.id}")
+                            )
+                        if plan_lines:
+                            channel_summaries.append((channel, tuple(plan_lines)))
+                    if channel_summaries:
+                        scored.append((60, catalog_recommendation_tariffs_fact(tuple(channel_summaries))))
                 if package_request and not named_package_ids:
                     # No package is a safe match. Do not fall through to the
                     # durable channel-memory tariff path, which can price an
@@ -494,7 +528,11 @@ class PublishedKnowledgeReader:
                 # A generic tariff question must not disclose catalogue-wide inventory, volume,
                 # or price ranges. Ask for the customer's goal and the minimum facts required to
                 # return one relevant, published channel plan.
-                if not package_request and not any(fact.kind == "plan" for _, fact in scored):
+                if (
+                    not package_request
+                    and not recommendation_tariffs
+                    and not any(fact.kind == "plan" for _, fact in scored)
+                ):
                     scored.append((10, catalog_tariff_fact()))
             if conversation_id is not None:
                 live_fact = None
@@ -1140,6 +1178,35 @@ def catalog_recommendations_fact(channels: tuple[ChannelRecord, ...]) -> Publish
         + "\nموضوع تبلیغ‌تون چیه تا گزینه مناسب‌تری پیشنهاد کنم؟",
         "catalog_guidance",
         tuple(f"channel:{channel.id}" for channel in channels),
+    )
+
+
+def catalog_recommendation_tariffs_fact(
+    channel_summaries: tuple[tuple[ChannelRecord, tuple[tuple[str, str], ...]], ...]
+) -> PublishedFact:
+    """Render top recorded-reach channels and their current published tariffs."""
+    lines = [
+        "بر اساس بیشترین میانگین بازدید ثبت‌شده و سپس تعداد اعضا، این گزینه‌ها مناسب‌ترند:"
+    ]
+    source_versions: list[str] = []
+    for channel, plans in channel_summaries:
+        members = f"{channel.subscribers:,}" if channel.subscribers is not None else "ثبت نشده"
+        views = f"{channel.average_views:,}" if channel.average_views is not None else "ثبت نشده"
+        lines.append(f"«{channel.name}» — میانگین بازدید: {views} | اعضا: {members}")
+        for line, source_version in plans:
+            lines.append(line)
+            source_versions.append(source_version)
+    lines.append("کدام کانال یا جایگاه را ترجیح می‌دید تا زمان انتشارش را بررسی کنم؟")
+    message = "\n".join(lines)
+    if len(message) > 4096:
+        raise ValueError("recommended channel tariffs exceed the Telegram message limit")
+    return PublishedFact(
+        "catalog:recommendation-tariffs",
+        None,
+        "پیشنهاد کانال‌ها و تعرفه‌ها",
+        message,
+        "catalog_guidance",
+        tuple(source_versions),
     )
 
 

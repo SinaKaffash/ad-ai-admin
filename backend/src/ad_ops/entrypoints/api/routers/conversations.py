@@ -93,11 +93,22 @@ class AiDraftResponse(BaseModel):
     evidence_references: list[dict[str, str]]
 
 
+class SalesStateResponse(BaseModel):
+    phase: str
+    customer_has_business_intent: bool
+    sales_stage: str
+    intent: str | None
+    requirements: dict[str, object]
+    state: dict[str, object]
+    version: int
+
+
 class ConversationDetailResponse(BaseModel):
     summary: ConversationResponse
     messages: list[MessageResponse]
     notes: list[NoteResponse]
     ai_drafts: list[AiDraftResponse]
+    sales_state: SalesStateResponse
     next_cursor: UUID | None
 
 

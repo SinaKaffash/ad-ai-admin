@@ -531,6 +531,19 @@ button {
   margin: 20px 0;
 }
 
+.sales-state {
+  display: grid;
+  gap: 4px;
+  margin: 16px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--accent-soft);
+}
+
+.sales-state span,
+.sales-state small { color: var(--muted); }
+
 .mode-controls button {
   padding: 7px 9px;
   border: 1px solid var(--line);

@@ -95,6 +95,30 @@ def test_openai_compatible_provider_preserves_the_configured_primary_model() -> 
     assert settings.ai_fallback_model == "qwen3.5:9b"
 
 
+def test_default_api_chain_uses_gpt5_nano_for_both_compatible_endpoints() -> None:
+    settings = Settings.model_validate(valid_settings(ai_provider="openai_compatible"))
+
+    assert settings.ai_primary_model == "openai/gpt-5-nano"
+    assert settings.ai_secondary_model == "openai/gpt-5-nano"
+    assert settings.ai_primary_max_output_tokens == 8192
+    assert settings.ai_primary_malformed_response_retries == 1
+
+
+def test_secondary_openai_compatible_endpoint_is_independently_configurable() -> None:
+    settings = Settings.model_validate(
+        valid_settings(
+            ai_provider="openai_compatible",
+            ai_primary_model="openai/gpt-5-nano",
+            ai_secondary_chat_completions_url="http://127.0.0.1:8002/v1/chat/completions/",
+            ai_secondary_model="gemma-3-27b-it",
+            ai_secondary_api_key_secret_ref="env:SECONDARY_LLM_API_KEY",
+        )
+    )
+
+    assert settings.ai_secondary_chat_completions_url == "http://127.0.0.1:8002/v1/chat/completions"
+    assert settings.ai_secondary_model == "gemma-3-27b-it"
+
+
 def test_role_specific_openrouter_priorities_fall_back_to_the_shared_list() -> None:
     settings = Settings.model_validate(
         valid_settings(
@@ -149,6 +173,7 @@ def test_empty_optional_role_specific_openrouter_priorities_use_the_shared_list(
         ("publication_retry_base_seconds", 0),
         ("ai_openrouter_models", "first,first"),
         ("ai_openrouter_attempt_timeout_seconds", 0),
+        ("ai_primary_malformed_response_retries", 3),
     ],
 )
 def test_invalid_dependency_configuration_is_rejected(field: str, value: str) -> None:

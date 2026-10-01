@@ -24,6 +24,7 @@ from ad_ops.domains.ai_runtime.knowledge import (
     catalog_package_unavailable_fact,
     catalog_plan_summaries_fact,
     catalog_plan_summary_fact,
+    catalog_recommendation_tariffs_fact,
     catalog_recommendations_fact,
     catalog_tariff_fact,
     catalog_terms_clarification_fact,
@@ -53,6 +54,21 @@ def test_general_guidance_recommends_ranked_channels_with_recorded_members() -> 
     assert "اخبار مشهد" in decision.customer_message
     assert not decision.requires_human
     assert evidence[0].kind.value == "approved_faq"
+
+
+def test_recommendation_tariffs_include_only_recorded_metrics_and_published_prices() -> None:
+    channel = ChannelRecord(
+        id=uuid4(), name="اخبار مشهد", subscribers=2_000_000, average_views=400_000
+    )
+
+    fact = catalog_recommendation_tariffs_fact(
+        ((channel, (("• پست ویژه: 7,450,000 تومان", "plan:published-v1"),)),)
+    )
+
+    assert "میانگین بازدید: 400,000" in fact.text
+    assert "اعضا: 2,000,000" in fact.text
+    assert "7,450,000 تومان" in fact.text
+    assert fact.source_versions == ("plan:published-v1",)
 
 
 def test_missing_terms_give_a_short_continuing_question() -> None:
