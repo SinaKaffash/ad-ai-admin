@@ -20,7 +20,7 @@ internal Compose network. They are intentionally not published to the host. The 
 worker, and scheduler use the same backend package and validated configuration.
 
 See [docs/architecture.md](docs/architecture.md) for the dependency direction and repository
-map, and [docs/implementation-plan.md](docs/implementation-plan.md) for later milestones.
+map.
 
 ## Prerequisites
 

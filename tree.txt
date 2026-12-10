@@ -273,7 +273,6 @@
 │   ├── controlled-autonomous-messaging.md
 │   ├── delayed-responses.md
 │   ├── identity-rbac.md
-│   ├── implementation-plan.md
 │   ├── inventory.md
 │   ├── pilot-acceptance.md
 │   ├── production-readiness.md
@@ -324,9 +323,7 @@
 ├── .env.example
 ├── .env.windows.example
 ├── .gitignore
-├── AGENTS.md
 ├── cd
-├── CODEX_PROMPTS.md
 ├── compose.yaml
 ├── conversation1.json
 ├── conversation2.json

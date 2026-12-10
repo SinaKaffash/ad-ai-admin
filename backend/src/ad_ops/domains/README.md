@@ -1,6 +1,6 @@
 # Domain boundary
 
-This directory is reserved for the domain-oriented modules defined by `AGENTS.md`:
+This directory is reserved for the domain-oriented modules used by the application:
 
 `identity`, `organizations`, `accounts`, `channels`, `catalog`, `inventory`,
 `conversations`, `ai_runtime`, `quotations`, `discounts`, `orders`, `payments`,
