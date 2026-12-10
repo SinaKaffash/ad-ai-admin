@@ -8,7 +8,9 @@ from ad_ops.domains.ai_runtime.creative_review import (
     CREATIVE_REQUEST_TEXT,
     CreativeReviewOutcome,
     creative_review_decision,
+    looks_like_text_advertisement,
     review_creative_turn,
+    review_submitted_creative,
 )
 from ad_ops.domains.ai_runtime.generation import (
     DraftGenerationService,
@@ -122,8 +124,8 @@ async def test_generation_keeps_a_plain_initial_greeting_outside_creative_gate()
 
     assert await service.generate_awaiting() == (response_id,)
     kwargs = decisions.decide.await_args.kwargs
-    assert kwargs.get("application_decision") is None
-    assert kwargs["allow_safe_fallback"] is True
+    assert kwargs["application_decision"] is not None
+    assert kwargs["allow_safe_fallback"] is False
 
 
 @pytest.mark.asyncio
@@ -159,7 +161,8 @@ async def test_generation_requests_banner_for_first_substantive_question() -> No
     service = DraftGenerationService(repository, decisions, SimpleNamespace(review=AsyncMock()))
 
     assert await service.generate_awaiting() == (response_id,)
-    assert "روز و ساعت" in decisions.decide.await_args.kwargs["application_decision"].customer_message
+    application_decision = decisions.decide.await_args.kwargs["application_decision"]
+    assert "روز و ساعت" in application_decision.customer_message
     repository.record_creative_gate.assert_not_awaited()
 
 
@@ -206,10 +209,71 @@ async def test_no_banner_reply_uses_the_deferred_customer_question() -> None:
     repository.record_creative_gate.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_validated_candidate_resumes_the_pending_tariff_question() -> None:
+    response_id = uuid4()
+    organization_id = uuid4()
+    question = "تعرفه کانال اخبار مشهد چقدر است؟"
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=3,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=(("INBOUND", question),),
+        customer_message="فروش محصولات محلی با ارسال فوری",
+        customer_content_type="PHOTO_CAPTION",
+        source_message_id=uuid4(),
+        source_message_revision=1,
+        deferred_customer_question=question,
+        advertisement_state="READY_NOT_SUBMITTED",
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+        record_advertisement_candidate=AsyncMock(return_value="VALIDATED"),
+    )
+    knowledge = SimpleNamespace(retrieve=AsyncMock(return_value=()))
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=creative_review_decision(CreativeReviewOutcome.RECEIVED),
+                provider="test",
+                model="test",
+                mechanism="test",
+            )
+        )
+    )
+
+    await DraftGenerationService(
+        repository, decisions, SimpleNamespace(review=AsyncMock()), knowledge
+    ).generate_awaiting()
+
+    recorded_outcome = repository.record_advertisement_candidate.await_args.args[1]
+    assert recorded_outcome is CreativeReviewOutcome.RECEIVED
+    assert knowledge.retrieve.await_args.args[2] == question
+
+
 def test_captionless_media_requires_manual_review() -> None:
     assert (
         review_creative_turn(
             text="", content_type="PHOTO", is_first_customer_turn=False, banner_was_requested=True
         )
+        is CreativeReviewOutcome.PENDING_MANUAL_REVIEW
+    )
+
+
+def test_candidate_review_only_screens_an_actual_submitted_creative() -> None:
+    assert (
+        review_submitted_creative(text="فروش اشتراک VPN با قیمت ویژه", content_type="TEXT")
+        is CreativeReviewOutcome.PROHIBITED
+    )
+    assert looks_like_text_advertisement("فروش محصول با قیمت ویژه؛ تماس 09121234567")
+    assert not looks_like_text_advertisement("تعرفه تبلیغات چقدر است؟")
+    assert (
+        review_submitted_creative(text="", content_type="PHOTO")
         is CreativeReviewOutcome.PENDING_MANUAL_REVIEW
     )

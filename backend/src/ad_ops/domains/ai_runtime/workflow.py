@@ -18,7 +18,6 @@ from langgraph.types import Command, interrupt
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from ad_ops.domains.ai_runtime.tools import (
-    EscalationReason,
     NarrowToolExecutor,
     ToolExecutionContext,
     ToolName,
@@ -308,17 +307,24 @@ class ConversationWorkflow:
         self, state: WorkflowGraphState, runtime: Runtime[GraphRuntimeContext]
     ) -> dict[str, object]:
         self._validate_runtime_scope(state, runtime.context.principal)
-        if state["confidence"] < self._low_confidence:
+        if state["pending_tool"] == ToolName.ESCALATE.value:
             return {
-                "pending_tool": ToolName.ESCALATE.value,
-                "tool_arguments": {"reason": EscalationReason.LOW_CONFIDENCE.value},
-                "stage": WorkflowStage.ESCALATING.value,
+                "pending_tool": None,
+                "tool_arguments": {},
+                "last_error_code": "AI_ESCALATION_DISABLED",
+                "stage": WorkflowStage.AWAITING_CUSTOMER.value,
+                "status": WorkflowStatus.PAUSED.value,
             }
-        if state["tool_steps"] >= state["max_tool_steps"]:
+        if (
+            state["confidence"] < self._low_confidence
+            or state["tool_steps"] >= state["max_tool_steps"]
+        ):
             return {
-                "pending_tool": ToolName.ESCALATE.value,
-                "tool_arguments": {"reason": EscalationReason.REPEATED_TOOL_FAILURE.value},
-                "stage": WorkflowStage.ESCALATING.value,
+                "pending_tool": None,
+                "tool_arguments": {},
+                "last_error_code": "AI_SAFE_FALLBACK_REQUIRED",
+                "stage": WorkflowStage.AWAITING_CUSTOMER.value,
+                "status": WorkflowStatus.PAUSED.value,
             }
         if state["pending_tool"] is None:
             return {
@@ -398,13 +404,6 @@ class ConversationWorkflow:
 
     def _route_after_tool(self, state: WorkflowGraphState) -> Route:
         if state["last_error_code"] is not None:
-            if state["last_tool"] == ToolName.ESCALATE.value:
-                return "finish"
-            if (
-                state["failure_count"] >= self._max_failures
-                or state["tool_steps"] >= state["max_tool_steps"]
-            ):
-                return "escalate"
             return "wait"
         if state["stage"] in {WorkflowStage.COMPLETED.value, WorkflowStage.ESCALATED.value}:
             return "finish"
@@ -412,10 +411,11 @@ class ConversationWorkflow:
 
     def _prepare_escalation(self, state: WorkflowGraphState) -> dict[str, object]:
         return {
-            "pending_tool": ToolName.ESCALATE.value,
-            "tool_arguments": {"reason": EscalationReason.REPEATED_TOOL_FAILURE.value},
-            "stage": WorkflowStage.ESCALATING.value,
-            "status": WorkflowStatus.ACTIVE.value,
+            "pending_tool": None,
+            "tool_arguments": {},
+            "last_error_code": "AI_SAFE_FALLBACK_REQUIRED",
+            "stage": WorkflowStage.AWAITING_CUSTOMER.value,
+            "status": WorkflowStatus.PAUSED.value,
         }
 
     def _wait_for_input(self, state: WorkflowGraphState) -> dict[str, object]:

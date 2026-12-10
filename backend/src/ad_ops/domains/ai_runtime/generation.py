@@ -16,8 +16,12 @@ from ad_ops.domains.ai_runtime.context import (
 )
 from ad_ops.domains.ai_runtime.creative_review import (
     CreativeReviewOutcome,
+    creative_candidate_rejected_decision,
     creative_review_decision,
+    is_media_content,
     is_no_creative_reply,
+    looks_like_text_advertisement,
+    review_submitted_creative,
 )
 from ad_ops.domains.ai_runtime.decision import (
     FAIL_CLOSED_DECISION,
@@ -41,8 +45,10 @@ from ad_ops.domains.ai_runtime.orchestration import (
 from ad_ops.domains.ai_runtime.ports import PromptRegistry
 from ad_ops.domains.ai_runtime.provider import AIProvider, ProviderConfig
 from ad_ops.domains.ai_runtime.sales_state import (
+    AdvertisementState,
     SemanticStateExtractor,
     StateExtractionPatch,
+    advertisement_readiness,
     discovery_decision,
 )
 from ad_ops.infrastructure.logging import CORRELATION_ID
@@ -91,6 +97,8 @@ class DraftInput:
     account_name: str
     recent_messages: tuple[tuple[str, str], ...]
     customer_message: str
+    source_message_id: UUID | None = None
+    source_message_revision: int | None = None
     customer_message_parts: tuple[str, ...] = ()
     customer_content_type: str = "TEXT"
     is_first_customer_turn: bool = False
@@ -114,6 +122,8 @@ class DraftInput:
     sales_state: dict[str, object] | None = None
     customer_state_history: tuple[str, ...] = ()
     deterministic_discovery: bool = False
+    advertisement_state: str = AdvertisementState.UNKNOWN.value
+    pending_customer_intent: str | None = None
 
 
 class DraftInputRepository(Protocol):
@@ -127,6 +137,10 @@ class DraftInputRepository(Protocol):
     async def record_creative_gate(
         self, draft: DraftInput, outcome: CreativeReviewOutcome, *, source_is_question: bool
     ) -> None: ...
+
+    async def record_advertisement_candidate(
+        self, draft: DraftInput, outcome: CreativeReviewOutcome
+    ) -> str: ...
 
 
 class DraftGenerationService:
@@ -170,21 +184,40 @@ class DraftGenerationService:
                     generated.append(draft_input.response_id)
                     continue
             facts: tuple[PublishedFact, ...] = ()
-            source_is_question = (
-                classify_customer_turn(draft_input.customer_message)
-                is not CustomerTurnKind.CONVERSATIONAL
+            # Sales questions must be handled even when no banner exists. A text
+            # post is creative only after the customer said it was ready; media is
+            # a candidate itself. This keeps a tariff enquiry out of validation.
+            is_candidate = (
+                is_media_content(draft_input.customer_content_type)
+                or looks_like_text_advertisement(draft_input.customer_message)
+                or (
+                    draft_input.advertisement_state == AdvertisementState.READY_NOT_SUBMITTED.value
+                    and bool(draft_input.customer_message.strip())
+                    and advertisement_readiness(draft_input.customer_message) is None
+                )
             )
-            # Sales questions must be handled even when no banner exists. Creative
-            # screening belongs to a later submission, not the first enquiry.
-            creative_outcome: CreativeReviewOutcome | None = None
+            creative_outcome = (
+                review_submitted_creative(
+                    text=draft_input.customer_message,
+                    content_type=draft_input.customer_content_type,
+                )
+                if is_candidate
+                else None
+            )
             if creative_outcome is not None:
-                recorder = getattr(self._repository, "record_creative_gate", None)
+                recorder = getattr(self._repository, "record_advertisement_candidate", None)
                 if recorder is not None:
-                    await recorder(
-                        draft_input, creative_outcome, source_is_question=source_is_question
-                    )
+                    candidate_state = await recorder(draft_input, creative_outcome)
+                    draft_input = replace(draft_input, advertisement_state=candidate_state)
+                    if candidate_state == AdvertisementState.VALIDATED.value:
+                        creative_outcome = CreativeReviewOutcome.RECEIVED
+                    elif candidate_state == AdvertisementState.REJECTED.value:
+                        creative_outcome = CreativeReviewOutcome.PROHIBITED
             effective_question = (
                 draft_input.deferred_customer_question
+                if creative_outcome is CreativeReviewOutcome.RECEIVED
+                and draft_input.deferred_customer_question
+                else draft_input.deferred_customer_question
                 if (
                     is_no_creative_reply(draft_input.customer_message)
                     and draft_input.deferred_customer_question
@@ -310,6 +343,10 @@ class DraftGenerationService:
                     WorkflowFact(name="lead_requires_human", value=plan.requires_human),
                     WorkflowFact(name="lead_reason", value=plan.reason),
                     WorkflowFact(name="creative_gate_state", value=draft_input.creative_gate_state),
+                    WorkflowFact(name="advertisement_state", value=draft_input.advertisement_state),
+                    WorkflowFact(
+                        name="pending_customer_intent", value=draft_input.pending_customer_intent
+                    ),
                     WorkflowFact(
                         name="sales_state", value=cast(JsonValue, draft_input.sales_state or {})
                     ),
@@ -365,16 +402,29 @@ class DraftGenerationService:
                     orchestration_plan=plan.model_dump(mode="json"),
                     allow_safe_fallback=False,
                 )
-            elif is_conversational and not draft_input.is_first_customer_turn:
+            elif is_conversational:
                 # Greetings, wellbeing, thanks and invitations to ask a question
-                # are not commercial or factual requests. Render locally so an
-                # LLM cannot redirect them into campaign discovery.
+                # are not commercial or factual requests. Render every such turn
+                # locally, including the first inbound batch, so an unavailable
+                # or misconfigured LLM cannot leave a new customer waiting or
+                # redirect them into campaign discovery.
                 outcome = await self._decisions.decide(
                     organization_id=draft_input.organization_id,
                     conversation_id=draft_input.conversation_id,
                     conversation_version=draft_input.conversation_version,
                     context=context,
                     application_decision=safe_fallback_decision(draft_input.customer_message),
+                    response_category=ResponseCategory.APPLICATION_GUIDANCE,
+                    orchestration_plan=plan.model_dump(mode="json"),
+                    allow_safe_fallback=False,
+                )
+            elif draft_input.advertisement_state == AdvertisementState.REJECTED.value:
+                outcome = await self._decisions.decide(
+                    organization_id=draft_input.organization_id,
+                    conversation_id=draft_input.conversation_id,
+                    conversation_version=draft_input.conversation_version,
+                    context=context,
+                    application_decision=creative_candidate_rejected_decision(),
                     response_category=ResponseCategory.APPLICATION_GUIDANCE,
                     orchestration_plan=plan.model_dump(mode="json"),
                     allow_safe_fallback=False,
@@ -449,6 +499,10 @@ class DraftGenerationService:
                 outcome.decision, facts_for_context, allow_application_render=False
             )
             if plan.action is LeadAction.ESCALATE:
+                handoff = getattr(self._repository, "handoff", None)
+                if handoff is not None and await handoff(draft_input, "POLICY_REQUIRES_HUMAN"):
+                    generated.append(draft_input.response_id)
+                    continue
                 decision = FAIL_CLOSED_DECISION
                 evidence = ()
             review = await self._autonomy.review(

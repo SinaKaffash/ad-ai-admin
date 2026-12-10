@@ -262,7 +262,7 @@ def tool_arguments(tool: ToolName) -> dict[str, JsonValue]:
         (ToolName.REQUEST_DISCOUNT, WorkflowStage.AWAITING_MANAGER, WorkflowStatus.PAUSED),
         (ToolName.ATTACH_RECEIPT, WorkflowStage.AWAITING_FINANCE, WorkflowStatus.PAUSED),
         (ToolName.LOOKUP_STATUS, WorkflowStage.COMPLETED, WorkflowStatus.COMPLETED),
-        (ToolName.ESCALATE, WorkflowStage.ESCALATED, WorkflowStatus.ESCALATED),
+        (ToolName.ESCALATE, WorkflowStage.AWAITING_CUSTOMER, WorkflowStatus.PAUSED),
     ],
 )
 async def test_explicit_graph_transitions(
@@ -282,7 +282,7 @@ async def test_explicit_graph_transitions(
     assert view.stage is stage
     assert view.status is status
     assert view.autonomous_send_enabled is False
-    assert gateway.calls == [tool]
+    assert gateway.calls == ([] if tool is ToolName.ESCALATE else [tool])
 
 
 @pytest.mark.asyncio
@@ -432,14 +432,16 @@ async def test_tool_rejection_is_safe_and_price_cannot_be_selected_by_model() ->
 
 
 @pytest.mark.asyncio
-async def test_low_confidence_and_repeated_failure_escalate_with_bounded_loop() -> None:
+async def test_low_confidence_and_repeated_failure_pause_without_human_takeover() -> None:
     principal, conversation_id, _, gateway, workflow = harness()
     low = await workflow.start(
         principal,
         WorkflowStart(conversation_id=conversation_id, conversation_version=4, confidence=0.2),
     )
-    assert low.stage is WorkflowStage.ESCALATED
-    assert gateway.calls == [ToolName.ESCALATE]
+    assert low.stage is WorkflowStage.AWAITING_CUSTOMER
+    assert low.status is WorkflowStatus.PAUSED
+    assert low.last_error_code == "AI_SAFE_FALLBACK_REQUIRED"
+    assert gateway.calls == []
 
     principal, conversation_id, _, gateway, workflow = harness()
     gateway.failures_remaining = 3
@@ -466,10 +468,10 @@ async def test_low_confidence_and_repeated_failure_escalate_with_bounded_loop() 
                 tool_arguments=tool_arguments(ToolName.DISCOVER_PLANS),
             ),
         )
-    assert view.stage is WorkflowStage.ESCALATED
+    assert view.stage is WorkflowStage.AWAITING_CUSTOMER
+    assert view.status is WorkflowStatus.PAUSED
     assert gateway.calls == [
         ToolName.DISCOVER_PLANS,
         ToolName.DISCOVER_PLANS,
         ToolName.DISCOVER_PLANS,
-        ToolName.ESCALATE,
     ]

@@ -10,14 +10,21 @@ from ad_ops.domains.ai_runtime.generation import (
     DraftInput,
     PendingDraft,
 )
-from ad_ops.domains.ai_runtime.orchestration import human_handoff_reason
+from ad_ops.domains.ai_runtime.orchestration import (
+    LeadAction,
+    LeadOrchestrator,
+    human_handoff_reason,
+)
 
 
-def test_explicit_human_request_is_handed_off() -> None:
+def test_explicit_human_request_is_classified_for_handoff() -> None:
     assert human_handoff_reason("لطفاً با یک کارشناس صحبت کنم") == "CUSTOMER_REQUESTED_HUMAN"
+    plan = LeadOrchestrator().plan("لطفاً با یک کارشناس صحبت کنم", ())
+    assert plan.action is LeadAction.ESCALATE
+    assert plan.requires_human is True
 
 
-def test_payment_and_legal_disputes_are_handed_off() -> None:
+def test_payment_and_legal_disputes_are_classified_for_handoff() -> None:
     assert human_handoff_reason("برای پرداخت اعتراض دارم") == "CUSTOMER_DISPUTE"
     assert human_handoff_reason("این یک شکایت حقوقی است") == "CUSTOMER_DISPUTE"
 
@@ -27,7 +34,37 @@ def test_routine_sales_question_remains_automatic() -> None:
 
 
 @pytest.mark.asyncio
-async def test_second_unresolved_factual_turn_creates_a_durable_handoff() -> None:
+async def test_explicit_human_request_transfers_conversation_control() -> None:
+    response_id = uuid4()
+    organization_id = uuid4()
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=2,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        recent_messages=(("INBOUND", "لطفاً با کارشناس صحبت کنم"),),
+        customer_message="لطفاً با کارشناس صحبت کنم",
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+        handoff=AsyncMock(return_value=True),
+    )
+    decisions = SimpleNamespace(decide=AsyncMock())
+
+    result = await DraftGenerationService(
+        repository, decisions, SimpleNamespace(review=AsyncMock())
+    ).generate_awaiting()
+
+    assert result == (response_id,)
+    repository.handoff.assert_awaited_once_with(draft, "CUSTOMER_REQUESTED_HUMAN")
+    decisions.decide.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_second_unresolved_factual_turn_hands_off() -> None:
     response_id = uuid4()
     organization_id = uuid4()
     draft = DraftInput(
@@ -47,7 +84,17 @@ async def test_second_unresolved_factual_turn_creates_a_durable_handoff() -> Non
         load=AsyncMock(return_value=draft),
         handoff=AsyncMock(return_value=True),
     )
-    decisions = SimpleNamespace(decide=AsyncMock())
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=FAIL_CLOSED_DECISION,
+                provider="application",
+                model="published-fact-v1",
+                mechanism="application_guidance",
+            )
+        )
+    )
     knowledge = SimpleNamespace(retrieve=AsyncMock(return_value=()))
 
     result = await DraftGenerationService(
@@ -102,3 +149,50 @@ async def test_wellbeing_turn_never_hands_off_after_a_fact_clarification() -> No
     repository.handoff.assert_not_awaited()
     decision = decisions.decide.await_args.kwargs["application_decision"]
     assert "احوال‌پرسی" in decision.customer_message
+
+
+@pytest.mark.asyncio
+async def test_first_greeting_batch_is_answered_without_a_provider_or_handoff() -> None:
+    """The customer's two quick greeting messages are debounced into one safe AI reply."""
+
+    response_id = uuid4()
+    organization_id = uuid4()
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=1,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=(("INBOUND", "سلام وقت بخیر عزیزم"), ("INBOUND", "خوبی؟")),
+        customer_message="سلام وقت بخیر عزیزم\nخوبی؟",
+        customer_message_parts=("سلام وقت بخیر عزیزم", "خوبی؟"),
+        is_first_customer_turn=True,
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+        handoff=AsyncMock(return_value=True),
+    )
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=FAIL_CLOSED_DECISION,
+                provider="application",
+                model="published-fact-v1",
+                mechanism="application_guidance",
+            )
+        )
+    )
+
+    result = await DraftGenerationService(
+        repository, decisions, SimpleNamespace(review=AsyncMock()), knowledge=SimpleNamespace()
+    ).generate_awaiting()
+
+    assert result == (response_id,)
+    repository.handoff.assert_not_awaited()
+    assert decisions.decide.await_args.kwargs["application_decision"].customer_message.startswith(
+        "سلام، وقت‌تون بخیر. ممنون از احوال‌پرسی‌تون"
+    )

@@ -1,11 +1,14 @@
 from ad_ops.domains.ai_runtime.sales_state import (
     EMPTY_REQUIREMENTS,
+    AdvertisementState,
     StateExtractionPatch,
+    advertisement_readiness,
     deterministic_conversation_state,
     discovery_decision,
     extract_sales_update,
     initial_sales_state_values,
     merge_semantic_state,
+    pending_customer_intent,
 )
 
 
@@ -110,3 +113,18 @@ def test_semantic_patch_cannot_set_commercial_answered_flags() -> None:
 
     assert state["commercial"]["asked_for_tariff"] is True  # type: ignore[index]
     assert state["commercial"]["tariff_answered"] is False  # type: ignore[index]
+
+
+def test_explicit_advertisement_readiness_and_pending_intent_are_deterministic() -> None:
+    assert (
+        advertisement_readiness("هنوز بنر ندارم، فقط قیمت رو می‌خوام")
+        is AdvertisementState.NOT_READY
+    )
+    assert advertisement_readiness("بنر تبلیغم آماده‌ست") is AdvertisementState.READY_NOT_SUBMITTED
+    assert advertisement_readiness("تعرفه تبلیغات چنده؟") is None
+    assert pending_customer_intent("تعرفه تبلیغات در اخبار مشهد چقدره؟").value == (
+        "GET_ADVERTISEMENT_TARIFF"
+    )
+    assert pending_customer_intent("فردا ساعت ۸ جای خالی دارید؟").value == (
+        "GET_ADVERTISEMENT_AVAILABILITY"
+    )

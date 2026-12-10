@@ -13,6 +13,7 @@ if sys.platform == "win32":
 
 @pytest.fixture(autouse=True)
 def isolate_settings_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
     for name in (
         "AD_OPS_DATABASE_URL",
         "AD_OPS_RABBITMQ_URL",
@@ -42,6 +43,7 @@ def isolate_settings_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[No
         "AD_OPS_AI_PRIMARY_MAX_OUTPUT_TOKENS",
         "AD_OPS_AI_PRIMARY_MALFORMED_RESPONSE_RETRIES",
         "AD_OPS_AI_SECONDARY_CHAT_COMPLETIONS_URL",
+        "AD_OPS_AI_SECONDARY_MODEL",
         "AD_OPS_AI_SECONDARY_MODEL",
         "AD_OPS_AI_SECONDARY_API_KEY_SECRET_REF",
         "AD_OPS_AI_SECONDARY_ATTEMPT_TIMEOUT_SECONDS",

@@ -4,7 +4,8 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from enum import StrEnum
+from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -28,6 +29,55 @@ EMPTY_REQUIREMENTS = {
 }
 
 logger = logging.getLogger(__name__)
+
+
+class AdvertisementState(StrEnum):
+    """Customer-facing creative readiness, owned by application state."""
+
+    UNKNOWN = "UNKNOWN"
+    NOT_READY = "NOT_READY"
+    READY_NOT_SUBMITTED = "READY_NOT_SUBMITTED"
+    SUBMITTED = "SUBMITTED"
+    VALIDATED = "VALIDATED"
+    REJECTED = "REJECTED"
+
+
+class PendingCustomerIntent(StrEnum):
+    TARIFF = "GET_ADVERTISEMENT_TARIFF"
+    AVAILABILITY = "GET_ADVERTISEMENT_AVAILABILITY"
+    TERMS = "GET_ADVERTISEMENT_TERMS"
+
+
+def advertisement_readiness(message: str) -> AdvertisementState | None:
+    """Recognize only explicit customer statements; ambiguity stays UNKNOWN."""
+
+    text = _normalized(message)
+    no_creative = (
+        r"(?:بنر|کریتیو|طرح|پست تبلیغاتی|محتوا).{0,20}(?:ندار|آماده نیست)"
+        r"|(?:ندارم|نداریم|آماده نیست).{0,20}(?:بنر|کریتیو|طرح|پست تبلیغاتی|محتوا)"
+    )
+    ready = (
+        r"(?:بنر|کریتیو|طرح|پست تبلیغاتی|محتوا).{0,20}(?:آماده(?:ست| است)?|دارم|داریم)"
+        r"|(?:آماده(?:ست| است)?|دارم|داریم).{0,20}(?:بنر|کریتیو|طرح|پست تبلیغاتی|محتوا)"
+    )
+    if re.search(no_creative, text):
+        return AdvertisementState.NOT_READY
+    if re.search(ready, text):
+        return AdvertisementState.READY_NOT_SUBMITTED
+    return None
+
+
+def pending_customer_intent(message: str) -> PendingCustomerIntent | None:
+    """Classify read-only advertising questions without making commercial decisions."""
+
+    text = _normalized(message)
+    if re.search(r"(?:جای خالی|ظرفیت|در دسترس|امشب|امروز|فردا|ساعت)", text):
+        return PendingCustomerIntent.AVAILABILITY
+    if re.search(r"(?:تعرفه|قیمت|هزینه|پین|رپورتاژ)", text):
+        return PendingCustomerIntent.TARIFF
+    if re.search(r"(?:شرایط|قوانین|نحوه|چطور منتشر|مدت)", text):
+        return PendingCustomerIntent.TERMS
+    return None
 
 
 def initial_conversation_state() -> dict[str, object]:
@@ -88,6 +138,7 @@ class CampaignPatch(BaseModel):
 
 class CommercialPatch(BaseModel):
     """Only customer requests are extractable; answered flags stay application-owned."""
+
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     asked_for_tariff: bool = False
@@ -105,6 +156,7 @@ class ConversationPatch(BaseModel):
 
 class StateExtractionPatch(BaseModel):
     """Untrusted semantic extraction result; never contains commercial outcomes."""
+
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     customer_profile: CustomerProfilePatch = Field(default_factory=CustomerProfilePatch)
@@ -174,9 +226,7 @@ def extract_sales_update(message: str) -> SalesStateUpdate:
         r"(?:حوزه|زمینه|کسب[ -]?و[ -]?کار|business|industry)\s*[:：-]?\s*([^،.\n]{2,80})",
         text,
     )
-    channel = re.search(
-        r"(?:کانال|channel)(?![‌-]?(?:ها|های))\s*[:：-]\s*([^،.\n]{2,80})", text
-    )
+    channel = re.search(r"(?:کانال|channel)(?![‌-]?(?:ها|های))\s*[:：-]\s*([^،.\n]{2,80})", text)
     if business:
         values["business_type"] = business.group(1).strip()
     else:
@@ -279,7 +329,7 @@ def merge_semantic_state(
     campaign["date"] = campaign.get("requested_date") or campaign.get("date")
     campaign["time"] = campaign.get("requested_time") or campaign.get("time")
     campaign["creative"] = campaign.get("creative_status") or campaign.get("creative")
-    return result
+    return cast(dict[str, object], result)
 
 
 def discovery_decision(requirements: dict[str, Any]) -> ConversationalDecision:

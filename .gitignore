@@ -26,3 +26,7 @@ frontend/next-env.d.ts
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Generated repository analysis and temporary test output
+graphify-out/
+.pytest_tmp/

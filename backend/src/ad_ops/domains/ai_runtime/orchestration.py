@@ -95,7 +95,6 @@ class LeadOrchestrator:
             token_budget=192,
         )
 
-
     async def refine_ambiguous(
         self,
         plan: OrchestrationPlan,

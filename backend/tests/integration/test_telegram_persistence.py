@@ -755,6 +755,68 @@ async def test_returning_to_ai_active_requeues_latest_mode_cancelled_inbound(
 
 
 @pytest.mark.asyncio
+async def test_releasing_human_control_requeues_unhandled_inbound_message(
+    postgres_messaging,
+) -> None:
+    """An explicit release recovers inbound work that was never queued for AI."""
+    factory, account_id, organization_id, user_id = postgres_messaging
+    now = datetime.now(UTC)
+    await ingest_fixture(factory, account_id, "business_connection.json", now)
+    await ingest_fixture(factory, account_id, "new_message.json", now)
+    async with factory() as uow:
+        conversation = await uow.session.scalar(select(ConversationRecord))
+        assert conversation is not None
+        conversation_id = conversation.id
+        await uow.transition_mode(
+            organization_id,
+            user_id,
+            conversation_id,
+            ConversationMode.HUMAN_ACTIVE,
+            "corr-takeover",
+            "CONVERSATION_TAKEN_OVER",
+            True,
+        )
+        await uow.commit()
+
+    # This inbound event is retained while a human owns the thread, but it is
+    # intentionally not scheduled until an authorized release occurs.
+    await ingest_synthetic_message(
+        factory,
+        account_id,
+        update_id=1002,
+        message_id=45,
+        now=now + timedelta(seconds=1),
+    )
+
+    async with factory() as uow:
+        open_batch = await uow.session.scalar(
+            select(ProcessingBatchRecord).where(ProcessingBatchRecord.state == "OPEN")
+        )
+        assert open_batch is None
+
+    async with factory() as uow:
+        result = await uow.transition_mode(
+            organization_id,
+            user_id,
+            conversation_id,
+            ConversationMode.AI_ACTIVE,
+            "corr-release",
+            "CONVERSATION_RELEASED",
+            False,
+        )
+        await uow.commit()
+
+    async with factory() as uow:
+        batch = await uow.session.scalar(
+            select(ProcessingBatchRecord).where(ProcessingBatchRecord.state == "OPEN")
+        )
+        assert batch is not None
+        assert batch.conversation_id == conversation_id
+        assert batch.conversation_version == result.version
+        assert batch.ready_at >= now
+
+
+@pytest.mark.asyncio
 async def test_newer_message_revision_makes_pending_response_stale(postgres_messaging) -> None:
     factory, account_id, organization_id, _ = postgres_messaging
     now = datetime.now(UTC)

@@ -1,6 +1,7 @@
 """PostgreSQL adapters for immutable prompts and safe decision traces."""
 
 # mypy: disable-error-code="no-untyped-def,no-untyped-call,assignment"
+import hashlib
 import uuid
 from datetime import UTC, datetime
 
@@ -37,11 +38,14 @@ from ad_ops.domains.ai_runtime.generation import DraftInput, PendingDraft
 from ad_ops.domains.ai_runtime.prompts import PromptVersion
 from ad_ops.domains.ai_runtime.sales_state import (
     EMPTY_REQUIREMENTS,
+    AdvertisementState,
     StateExtractionPatch,
+    advertisement_readiness,
     deterministic_conversation_state,
     extract_sales_update,
     initial_sales_state_values,
     merge_semantic_state,
+    pending_customer_intent,
 )
 from ad_ops.domains.ai_runtime.tools import ToolExecutionContext
 from ad_ops.domains.ai_runtime.workflow import (
@@ -76,6 +80,14 @@ from ad_ops.domains.orders.persistence import NotificationOutboxRecord
 from ad_ops.domains.organizations.persistence import OrganizationRecord
 from ad_ops.infrastructure.database import Base, SessionFactory
 from ad_ops.shared.errors import ApplicationError, permission_denied
+
+
+def _pending_intent_name(state: dict[str, object]) -> str | None:
+    pending = state.get("pending_customer_intent")
+    if not isinstance(pending, dict):
+        return None
+    value = pending.get("intent")
+    return value if isinstance(value, str) else None
 
 
 class PromptVersionRecord(Base):
@@ -137,6 +149,55 @@ class CreativeGateRecord(Base):
     deferred_revision: Mapped[int | None] = mapped_column(Integer)
     reviewed_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
     reviewer_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AdvertisementCandidateRecord(Base):
+    """Auditable validation record for one customer-authored creative revision."""
+
+    __tablename__ = "advertisement_candidates"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id",
+            "source_message_id",
+            "source_revision",
+            name="uq_advertisement_candidate_source_revision",
+        ),
+        ForeignKeyConstraint(
+            ["conversation_id", "organization_id"],
+            ["messaging_conversations.id", "messaging_conversations.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["source_message_id", "conversation_id", "organization_id"],
+            ["messages.id", "messages.conversation_id", "messages.organization_id"],
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "state IN ('SUBMITTED', 'PENDING_MANUAL_REVIEW', 'VALIDATED', 'REJECTED')",
+            name="ck_advertisement_candidate_state",
+        ),
+        Index(
+            "ix_advertisement_candidate_conversation_state",
+            "organization_id",
+            "conversation_id",
+            "state",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    source_message_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    source_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    validation_code: Mapped[str | None] = mapped_column(String(80))
+    reviewer_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT")
+    )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -736,6 +797,27 @@ class SqlAlchemyDraftInputRepository:
                 "state": sales_state.state,
                 "version": sales_state.version,
             }
+            # Pending intent is application-owned context for a later creative
+            # submission. It never contains a price, availability answer, or
+            # model-authored business result.
+            intent = pending_customer_intent(source_text)
+            if intent is not None:
+                durable_state = dict(sales_state.state or {})
+                durable_state["pending_customer_intent"] = {
+                    "intent": intent.value,
+                    "source_message_id": str(source_message.id),
+                    "source_revision": source_message.current_revision,
+                }
+                sales_state.state = durable_state
+                sales_state.updated_at = now
+                state_payload["state"] = durable_state
+            readiness = advertisement_readiness(source_text)
+            if readiness is not None:
+                durable_state = dict(sales_state.state or {})
+                durable_state["advertisement_state"] = readiness.value
+                sales_state.state = durable_state
+                sales_state.updated_at = now
+                state_payload["state"] = durable_state
             gate = None
             if conversation.customer_id is not None:
                 gate = await session.scalar(
@@ -832,6 +914,34 @@ class SqlAlchemyDraftInputRepository:
                     )
                 )
             )
+            if deferred_question is None:
+                pending = (sales_state.state or {}).get("pending_customer_intent")
+                if isinstance(pending, dict):
+                    try:
+                        pending_id = uuid.UUID(str(pending.get("source_message_id")))
+                        raw_revision = pending.get("source_revision")
+                        pending_revision = (
+                            int(raw_revision) if isinstance(raw_revision, (str, int)) else None
+                        )
+                    except (TypeError, ValueError):
+                        pending_id = None
+                        pending_revision = None
+                    if pending_id is not None and pending_revision is not None:
+                        deferred_question = await session.scalar(
+                            select(MessageRevisionRecord.text)
+                            .join(
+                                MessageRecord,
+                                MessageRecord.id == MessageRevisionRecord.message_id,
+                            )
+                            .where(
+                                MessageRevisionRecord.message_id == pending_id,
+                                MessageRevisionRecord.revision_number == pending_revision,
+                                MessageRecord.organization_id == item.organization_id,
+                                MessageRecord.conversation_id == conversation.id,
+                                MessageRecord.direction == "INBOUND",
+                                MessageRecord.deleted_at.is_(None),
+                            )
+                        )
             return DraftInput(
                 response_id=response.id,
                 organization_id=response.organization_id,
@@ -842,6 +952,8 @@ class SqlAlchemyDraftInputRepository:
                 account_id=account.id,
                 recent_messages=chronological,
                 customer_message=source_text,
+                source_message_id=source_message.id,
+                source_message_revision=response.source_message_revision,
                 customer_message_parts=batch_parts,
                 customer_content_type=source_content_type,
                 is_first_customer_turn=not bool(prior_inbound_count),
@@ -859,6 +971,10 @@ class SqlAlchemyDraftInputRepository:
                 sales_state=state_payload,
                 customer_state_history=customer_channel_history,
                 deterministic_discovery=(update.is_campaign_enquiry and was_social_opening),
+                advertisement_state=(
+                    str((sales_state.state or {}).get("advertisement_state", "UNKNOWN"))
+                ),
+                pending_customer_intent=_pending_intent_name(sales_state.state or {}),
             )
 
     async def persist_state_extraction(
@@ -907,6 +1023,15 @@ class SqlAlchemyDraftInputRepository:
                 if item
             )
             state = merge_semantic_state(deterministic_conversation_state(texts), patch)
+            # Application-owned candidate/pending-intent metadata is not rebuilt
+            # by the advisory semantic extractor.
+            for key in (
+                "advertisement_state",
+                "current_advertisement_candidate_id",
+                "pending_customer_intent",
+            ):
+                if key in (row.state or {}):
+                    state[key] = (row.state or {})[key]
             campaign = state["campaign"]
             conversation = state["conversation"]
             assert isinstance(campaign, dict) and isinstance(conversation, dict)
@@ -916,9 +1041,11 @@ class SqlAlchemyDraftInputRepository:
                 row.phase = "discovery" if campaign.get("advertising") else "social_opening"
                 row.customer_has_business_intent = bool(campaign.get("advertising"))
                 row.sales_stage = "DISCOVERY" if campaign.get("advertising") else "SOCIAL_OPENING"
-                row.intent = conversation.get("current_intent") if isinstance(
-                    conversation.get("current_intent"), str
-                ) else None
+                row.intent = (
+                    conversation.get("current_intent")
+                    if isinstance(conversation.get("current_intent"), str)
+                    else None
+                )
                 row.version += 1
                 row.updated_at = datetime.now(UTC)
             return {
@@ -1006,6 +1133,114 @@ class SqlAlchemyDraftInputRepository:
                 gate.reviewed_message_id = source.id
             gate.updated_at = now
 
+    async def record_advertisement_candidate(
+        self, draft: DraftInput, outcome: CreativeReviewOutcome
+    ) -> str:
+        """Create or reuse one candidate, then persist its deterministic disposition."""
+
+        if draft.source_message_id is None or draft.source_message_revision is None:
+            return AdvertisementState.UNKNOWN.value
+        async with self._sessions() as session, session.begin():
+            conversation = await session.scalar(
+                select(ConversationRecord)
+                .where(
+                    ConversationRecord.id == draft.conversation_id,
+                    ConversationRecord.organization_id == draft.organization_id,
+                    ConversationRecord.version == draft.conversation_version,
+                )
+                .with_for_update()
+            )
+            if conversation is None:
+                return AdvertisementState.UNKNOWN.value
+            source = await session.scalar(
+                select(MessageRecord)
+                .where(
+                    MessageRecord.id == draft.source_message_id,
+                    MessageRecord.organization_id == draft.organization_id,
+                    MessageRecord.conversation_id == draft.conversation_id,
+                    MessageRecord.direction == "INBOUND",
+                    MessageRecord.deleted_at.is_(None),
+                    MessageRecord.current_revision == draft.source_message_revision,
+                )
+                .with_for_update()
+            )
+            if source is None:
+                return AdvertisementState.UNKNOWN.value
+            candidate = await session.scalar(
+                select(AdvertisementCandidateRecord)
+                .where(
+                    AdvertisementCandidateRecord.organization_id == draft.organization_id,
+                    AdvertisementCandidateRecord.source_message_id == source.id,
+                    AdvertisementCandidateRecord.source_revision == draft.source_message_revision,
+                )
+                .with_for_update()
+            )
+            now = datetime.now(UTC)
+            state = (
+                "VALIDATED"
+                if outcome is CreativeReviewOutcome.RECEIVED
+                else "REJECTED"
+                if outcome is CreativeReviewOutcome.PROHIBITED
+                else "PENDING_MANUAL_REVIEW"
+            )
+            fingerprint = hashlib.sha256(
+                f"{source.id}:{draft.source_message_revision}:{draft.customer_content_type}:{draft.customer_message}".encode()
+            ).hexdigest()
+            if candidate is None:
+                candidate = AdvertisementCandidateRecord(
+                    id=uuid.uuid4(),
+                    organization_id=draft.organization_id,
+                    conversation_id=draft.conversation_id,
+                    source_message_id=source.id,
+                    source_revision=draft.source_message_revision,
+                    content_fingerprint=fingerprint,
+                    state=state,
+                    validation_code=outcome.value,
+                    reviewed_at=now if state in {"VALIDATED", "REJECTED"} else None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(candidate)
+            else:
+                state = candidate.state
+            sales_state = await session.scalar(
+                select(ConversationSalesStateRecord)
+                .where(
+                    ConversationSalesStateRecord.organization_id == draft.organization_id,
+                    ConversationSalesStateRecord.conversation_id == draft.conversation_id,
+                )
+                .with_for_update()
+            )
+            public_state = (
+                AdvertisementState.VALIDATED.value
+                if state == "VALIDATED"
+                else AdvertisementState.REJECTED.value
+                if state == "REJECTED"
+                else AdvertisementState.SUBMITTED.value
+            )
+            if sales_state is not None:
+                durable_state = dict(sales_state.state or {})
+                durable_state["advertisement_state"] = public_state
+                durable_state["current_advertisement_candidate_id"] = str(candidate.id)
+                sales_state.state = durable_state
+                sales_state.updated_at = now
+            session.add(
+                AuditEventRecord(
+                    organization_id=draft.organization_id,
+                    actor_user_id=None,
+                    event_type=f"ADVERTISEMENT_CANDIDATE_{state}",
+                    outcome="SUCCESS",
+                    target_type="conversation",
+                    target_id=draft.conversation_id,
+                    details={
+                        "candidate_id": str(candidate.id),
+                        "source_message_id": str(source.id),
+                    },
+                    occurred_at=now,
+                )
+            )
+            return public_state
+
 
 class CreativeGateReviewService:
     """Tenant-scoped staff resolution for captionless creative reviews."""
@@ -1055,6 +1290,102 @@ class CreativeGateReviewService:
                 raise ApplicationError(
                     "CONVERSATION_NOT_FOUND", "The conversation was not found.", 404
                 )
+            candidate = await session.scalar(
+                select(AdvertisementCandidateRecord)
+                .join(
+                    MessageRecord,
+                    (MessageRecord.id == AdvertisementCandidateRecord.source_message_id)
+                    & (
+                        MessageRecord.organization_id
+                        == AdvertisementCandidateRecord.organization_id
+                    )
+                    & (
+                        MessageRecord.conversation_id
+                        == AdvertisementCandidateRecord.conversation_id
+                    ),
+                )
+                .where(
+                    MessageRecord.deleted_at.is_(None),
+                    MessageRecord.current_revision == AdvertisementCandidateRecord.source_revision,
+                    AdvertisementCandidateRecord.organization_id == principal.organization_id,
+                    AdvertisementCandidateRecord.conversation_id == conversation_id,
+                    AdvertisementCandidateRecord.state == "PENDING_MANUAL_REVIEW",
+                )
+                .order_by(desc(AdvertisementCandidateRecord.created_at))
+                .with_for_update()
+            )
+            if candidate is not None:
+                now = datetime.now(UTC)
+                candidate.state = "VALIDATED" if approved else "REJECTED"
+                candidate.reviewer_user_id = principal.user_id
+                candidate.reviewed_at = candidate.updated_at = now
+                sales_state = await session.scalar(
+                    select(ConversationSalesStateRecord)
+                    .where(
+                        ConversationSalesStateRecord.organization_id == principal.organization_id,
+                        ConversationSalesStateRecord.conversation_id == conversation_id,
+                    )
+                    .with_for_update()
+                )
+                if sales_state is not None:
+                    durable_state = dict(sales_state.state or {})
+                    durable_state["advertisement_state"] = (
+                        AdvertisementState.VALIDATED.value
+                        if approved
+                        else AdvertisementState.REJECTED.value
+                    )
+                    durable_state["current_advertisement_candidate_id"] = str(candidate.id)
+                    sales_state.state = durable_state
+                    sales_state.updated_at = now
+                session.add(
+                    AuditEventRecord(
+                        organization_id=principal.organization_id,
+                        actor_user_id=principal.user_id,
+                        event_type=(
+                            "ADVERTISEMENT_CANDIDATE_APPROVED"
+                            if approved
+                            else "ADVERTISEMENT_CANDIDATE_REJECTED"
+                        ),
+                        outcome="SUCCESS",
+                        target_type="conversation",
+                        target_id=conversation_id,
+                        correlation_id=correlation_id,
+                        details={"candidate_id": str(candidate.id)},
+                        occurred_at=now,
+                    )
+                )
+                existing = await session.scalar(
+                    select(PendingAiResponseRecord.id).where(
+                        PendingAiResponseRecord.organization_id == principal.organization_id,
+                        PendingAiResponseRecord.conversation_id == conversation_id,
+                        PendingAiResponseRecord.source_message_id == candidate.source_message_id,
+                        PendingAiResponseRecord.source_message_revision
+                        == candidate.source_revision,
+                        PendingAiResponseRecord.state.in_(
+                            ("AWAITING_POLICY", "PENDING", "SENDING")
+                        ),
+                    )
+                )
+                if existing is None:
+                    session.add(
+                        PendingAiResponseRecord(
+                            organization_id=principal.organization_id,
+                            conversation_id=conversation_id,
+                            generated_for_version=conversation.version,
+                            source_message_id=candidate.source_message_id,
+                            source_message_revision=candidate.source_revision,
+                            text="",
+                            not_before=now,
+                            state="AWAITING_POLICY",
+                            created_at=now,
+                            intent_category="GENERAL",
+                        )
+                    )
+                return {
+                    "conversation_id": conversation_id,
+                    "state": candidate.state,
+                    "duplicate": False,
+                }
             gate = await session.scalar(
                 select(CreativeGateRecord)
                 .where(
@@ -1280,10 +1611,7 @@ class SqlAlchemyAutonomyUnitOfWork:
         )
         self.session.add(record)
         response.text = candidate.decision.customer_message
-        if (
-            candidate.decision.intent.value == "clarification"
-            and candidate.decision.missing_fields
-        ):
+        if candidate.decision.intent.value == "clarification" and candidate.decision.missing_fields:
             response.intent_category = "FACT_CLARIFICATION"
         response.autonomy_decision_id = result.id
         response.state = {

@@ -357,9 +357,11 @@ reviewed`, and `AI reply dispatch completed`. Inspect the safe error code or pol
 reason when no send occurs. Model output and customer text are excluded from these logs.
 Draft-only mode generates reviewable drafts but never automatically sends them; human,
 paused and closed conversations do not generate replies. Account and organization
-rollout gates still apply to AI-active conversations. Cancelled historical batches are
-not replayed when modes or provider settings change; send a fresh message from another
-Telegram account to the connected Business account to test the corrected flow.
+rollout gates still apply to AI-active conversations. When an authorized inbox release
+moves a `HUMAN_ACTIVE` conversation to `AI_ACTIVE`, the latest unhandled inbound turn is
+regenerated as a fresh, policy-checked batch; no stale draft is reused. Other mode or
+provider changes do not replay cancelled historical batches, so send a fresh message
+from another Telegram account to test those changes.
 
 Polling timeouts occur before ingestion and are retried with backoff. A polling recovery
 log means connectivity recovered; it does not establish that a response was sent.

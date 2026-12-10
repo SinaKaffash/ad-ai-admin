@@ -308,6 +308,80 @@ async def test_catalog_tariff_is_rendered_from_the_published_fact_without_model_
 
 
 @pytest.mark.asyncio
+async def test_dairy_business_discovery_returns_published_recommendations_without_handoff() -> None:
+    response_id = uuid4()
+    organization_id = uuid4()
+    recommendation = (
+        "بر اساس بیشترین میانگین بازدید ثبت‌شده، این گزینه‌ها مناسب‌ترند:\n"
+        "«اخبارفوری» — میانگین بازدید: 400,000 | اعضا: 2,000,000\n"
+        "• پست ویژه: 12,000,000 تومان"
+    )
+    draft = DraftInput(
+        response_id=response_id,
+        organization_id=organization_id,
+        conversation_id=uuid4(),
+        conversation_version=5,
+        conversation_mode="AI_ACTIVE",
+        account_name="Advertising Desk",
+        account_id=uuid4(),
+        recent_messages=(
+            ("INBOUND", "من میخوام در کانال های شما تبلیغ بزارم"),
+            ("OUTBOUND", "لطفاً کسب‌وکارتون و زمان مدنظرتون رو بفرمایید."),
+            (
+                "INBOUND",
+                "من یک گاوداری دارم و میخوام لبنیات ارگانیک رو به مردم بفروشم و "
+                "میخوام محصولاتم رو تبلیغ کنم",
+            ),
+        ),
+        customer_message=(
+            "من یک گاوداری دارم و میخوام لبنیات ارگانیک رو به مردم بفروشم و "
+            "میخوام محصولاتم رو تبلیغ کنم"
+        ),
+        sales_state={
+            "requirements": {"advertising": True, "business_type": "گاوداری", "channel": None}
+        },
+    )
+    repository = SimpleNamespace(
+        awaiting=AsyncMock(return_value=(PendingDraft(response_id, organization_id),)),
+        load=AsyncMock(return_value=draft),
+        handoff=AsyncMock(return_value=True),
+    )
+    fact = PublishedFact(
+        "catalog:recommendations",
+        None,
+        "کانال‌های پیشنهادی",
+        recommendation,
+        "catalog_summary",
+        ("plan:published:v4",),
+    )
+    knowledge = SimpleNamespace(retrieve=AsyncMock(return_value=(fact,)))
+    decisions = SimpleNamespace(
+        decide=AsyncMock(
+            return_value=SimpleNamespace(
+                run_id=uuid4(),
+                decision=FAIL_CLOSED_DECISION,
+                provider="application",
+                model="published-fact-v1",
+                mechanism="published_catalog_guidance",
+            )
+        )
+    )
+    autonomy = SimpleNamespace(review=AsyncMock())
+
+    result = await DraftGenerationService(
+        repository, decisions, autonomy, knowledge=knowledge
+    ).generate_awaiting()
+
+    assert result == (response_id,)
+    assert "پیشنهاد بهترین کانال" in knowledge.retrieve.await_args.args[2]
+    assert (
+        decisions.decide.await_args.kwargs["application_decision"].customer_message
+        == recommendation
+    )
+    repository.handoff.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_published_policy_answer_is_passed_to_the_customer_model() -> None:
     response_id = uuid4()
     organization_id = uuid4()

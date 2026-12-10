@@ -136,6 +136,32 @@ def review_creative_turn(
     return None
 
 
+def review_submitted_creative(*, text: str, content_type: str) -> CreativeReviewOutcome:
+    """Screen content already identified as a customer advertisement candidate.
+
+    Unlike the legacy gate helper this never treats a sales enquiry as creative.
+    It only consumes a source message that orchestration has established is an
+    actual candidate.
+    """
+
+    if is_captionless_media(content_type, text):
+        return CreativeReviewOutcome.PENDING_MANUAL_REVIEW
+    if contains_prohibited_creative_content(text):
+        return CreativeReviewOutcome.PROHIBITED
+    return CreativeReviewOutcome.RECEIVED
+
+
+def looks_like_text_advertisement(text: str) -> bool:
+    """Conservatively recognize a pasted text post without treating questions as ads."""
+
+    normalized = _normalize(text)
+    promotion = bool(re.search(r"(?:خرید|فروش|سفارش|ثبت[ ]?نام|تخفیف|ارسال|قیمت ویژه)", normalized))
+    call_to_action = bool(
+        re.search(r"(?:@\w+|https?://|t\.me/|تماس|دایرکت|۰?9\d{9}|09\d{9})", normalized)
+    )
+    return promotion and call_to_action
+
+
 def creative_review_decision(outcome: CreativeReviewOutcome) -> ConversationalDecision:
     if outcome is CreativeReviewOutcome.ASK_FOR_CREATIVE:
         message = CREATIVE_REQUEST_TEXT
@@ -183,6 +209,25 @@ def creative_review_decision(outcome: CreativeReviewOutcome) -> ConversationalDe
         requires_human=False,
         risk_level=RiskLevel.LOW,
         customer_message=message,
+    )
+
+
+def creative_candidate_rejected_decision() -> ConversationalDecision:
+    """A neutral response for an authorized/manual rejection without invented evidence."""
+
+    return ConversationalDecision(
+        intent=DecisionIntent.CAMPAIGN_REQUIREMENTS,
+        confidence=1.0,
+        extracted_requirements={},
+        missing_fields=["compliant_advertisement_creative"],
+        next_action=NextAction.ASK_FOR_REQUIREMENTS,
+        requested_tool=None,
+        requires_human=False,
+        risk_level=RiskLevel.LOW,
+        customer_message=(
+            "متأسفیم، این نسخه برای انتشار قابل پذیرش نیست. "
+            "اگر نسخه مجاز دیگری دارید، لطفاً همان را ارسال کنید."
+        ),
     )
 
 
